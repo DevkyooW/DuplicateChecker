@@ -603,6 +603,73 @@ func (m *Manager) DeleteFile(taskID, groupID, fileID string, forcePermanent bool
 	return snap, meta, nil
 }
 
+// DeleteGroupDuplicates deletes all non-kept duplicate files in a group, keeping only the suggested-keep file.
+// Respects PreferTrash; once only 1 real file remains and 0 symlinks exist, removes the resolved group from the task list.
+func (m *Manager) DeleteGroupDuplicates(taskID, groupID string, forcePermanent bool) (*model.Task, model.ActionMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	t, ok := m.tasks[taskID]
+	if !ok {
+		return nil, model.ActionMeta{}, errors.New("任务不存在")
+	}
+	gi := findGroupIdx(t, groupID)
+	if gi < 0 {
+		return nil, model.ActionMeta{}, errors.New("分组不存在")
+	}
+	g := &t.Groups[gi]
+	if len(g.Files) <= 1 {
+		return cloneTask(t), model.ActionMeta{Message: "当前分组已无可删除的重复文件"}, nil
+	}
+
+	remaining := make([]model.FileItem, 0, 1)
+	var trashCount, permCount int
+	for idx, f := range g.Files {
+		if f.ID == g.KeepFileID {
+			remaining = append(remaining, f)
+			continue
+		}
+		meta, err := m.removeSourceFile(f.Path, m.settings.PreferTrash, forcePermanent)
+		if err != nil {
+			remaining = append(remaining, g.Files[idx:]...)
+			g.Files = remaining
+			t.RecomputeStats()
+			m.persistLocked()
+			return nil, model.ActionMeta{}, err
+		}
+		if meta.UsedTrash {
+			trashCount++
+		} else {
+			permCount++
+		}
+	}
+	g.Files = remaining
+
+	if len(g.Files) == 0 {
+		removeAllGroupSymlinks(g)
+		t.Groups = append(t.Groups[:gi], t.Groups[gi+1:]...)
+	} else if len(g.Files) == 1 && len(g.Symlinks) == 0 {
+		t.Groups = append(t.Groups[:gi], t.Groups[gi+1:]...)
+	}
+
+	outMeta := model.ActionMeta{
+		UsedTrash:       trashCount > 0,
+		PermanentDelete: permCount > 0,
+	}
+	if trashCount > 0 && permCount == 0 {
+		outMeta.Message = fmt.Sprintf("已将 %d 个重复文件移至回收站", trashCount)
+	} else {
+		outMeta.Message = fmt.Sprintf("已永久删除 %d 个重复文件", permCount)
+	}
+
+	t.RecomputeStats()
+	t.UpdatedAt = model.NowUnix()
+	m.persistLocked()
+	snap := cloneTask(t)
+	go m.broadcast("task_updated", taskID, snap)
+	return snap, outMeta, nil
+}
+
 // ConvertFileToSymlink replaces a non-kept duplicate file with a symlink pointing to the suggested-keep file.
 // The original duplicate source file is moved to Trash first when PreferTrash is enabled.
 func (m *Manager) ConvertFileToSymlink(taskID, groupID, fileID string, forcePermanent bool) (*model.Task, model.ActionMeta, error) {

@@ -173,20 +173,84 @@
             <div id="verify-banner" class="verify-banner hidden"></div>
           </section>
 
-          <!-- Groups Toolbar -->
-          <section class="groups-toolbar">
-            <div class="search-wrap">
-              <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <input id="filter-input" type="search" placeholder="筛选文件名、路径或扩展名..." autocomplete="off" />
+          <!-- Groups Toolbar (Search + Sort + Filter + Collapse/Expand) -->
+          <section class="groups-toolbar-wrap">
+            <div class="groups-toolbar">
+              <div class="search-wrap">
+                <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="filter-input" type="search" placeholder="搜索文件名、路径、日期时间（如 2026-12-29）..." autocomplete="off" />
+              </div>
+
+              <div class="sort-controls">
+                <select id="sort-field" class="select-input" title="排序字段" aria-label="排序字段">
+                  <option value="reclaimable">按可释放空间</option>
+                  <option value="size">按文件大小</option>
+                  <option value="name">按文件名</option>
+                  <option value="modTime">按修改时间</option>
+                  <option value="createTime">按创建时间</option>
+                </select>
+                <button id="btn-sort-dir" class="btn btn-secondary btn-sm" title="切换正序/倒序">倒序 ↓</button>
+                <button id="btn-toggle-filters" class="btn btn-secondary btn-sm">
+                  <span>高级筛选</span>
+                  <span id="filter-active-badge" class="pill pill-muted hidden">0</span>
+                </button>
+              </div>
+
+              <div class="toolbar-actions">
+                <button id="btn-expand-all" class="btn btn-secondary btn-sm">一键全部展开</button>
+                <button id="btn-collapse-all" class="btn btn-secondary btn-sm">一键全部折叠</button>
+              </div>
             </div>
-            <div class="toolbar-actions">
-              <button id="btn-expand-all" class="btn btn-secondary btn-sm">一键全部展开</button>
-              <button id="btn-collapse-all" class="btn btn-secondary btn-sm">一键全部折叠</button>
+
+            <!-- Collapsible Advanced Filter Panel -->
+            <div id="advanced-filter-panel" class="advanced-filter-panel hidden">
+              <div class="filter-field">
+                <label for="filter-ext">扩展名</label>
+                <select id="filter-ext" class="select-input">
+                  <option value="">全部扩展名</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="filter-depth">目录层级</label>
+                <select id="filter-depth" class="select-input">
+                  <option value="">全部层级</option>
+                  <option value="0">根目录（0 层）</option>
+                  <option value="1">1 层子目录</option>
+                  <option value="2">2 层子目录</option>
+                  <option value="3">3 层子目录</option>
+                  <option value="4">4 层子目录</option>
+                  <option value="5+">5 层及以上</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="filter-time-field">时间字段</label>
+                <select id="filter-time-field" class="select-input">
+                  <option value="modTime">修改时间</option>
+                  <option value="createTime">创建时间</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="filter-time-start">开始日期时间</label>
+                <input id="filter-time-start" class="text-input input-sm" type="datetime-local" />
+              </div>
+              <div class="filter-field">
+                <label for="filter-time-end">结束日期时间</label>
+                <input id="filter-time-end" class="text-input input-sm" type="datetime-local" />
+              </div>
+              <div class="filter-field filter-reset-col">
+                <button id="btn-reset-filters" class="btn btn-secondary btn-sm">清空筛选</button>
+              </div>
             </div>
+
+            <div id="groups-result-bar" class="groups-result-bar hidden"></div>
           </section>
 
-          <!-- Duplicate Groups Container -->
+          <!-- Duplicate Groups Container (Dynamic Incremental Loading) -->
           <section id="groups-container" class="groups-container"></section>
+          <div id="load-more-sentinel" class="load-more-bar hidden">
+            <span id="load-more-text" class="load-more-text"></span>
+            <button id="btn-load-more" class="btn btn-secondary btn-sm">加载更多</button>
+          </div>
         </div>
       </main>
     </div>

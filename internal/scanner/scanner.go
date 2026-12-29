@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/DevkyooW/DuplicateChecker/internal/model"
+	"github.com/DevkyooW/DuplicateChecker/internal/platform"
 )
 
 const (
@@ -119,7 +120,8 @@ type scannedFile struct {
 	dir     string
 	ext     string
 	size    int64
-	modTime int64
+	modTime    int64
+	createTime int64
 }
 
 type hashedResult struct {
@@ -235,7 +237,8 @@ func Scan(ctx context.Context, opts Options) ([]model.DuplicateGroup, model.Scan
 				dir:     filepath.Dir(cleanPath),
 				ext:     ext,
 				size:    size,
-				modTime: fi.ModTime().UnixMilli(),
+				modTime:    fi.ModTime().UnixMilli(),
+				createTime: platform.FileCreateTime(fi),
 			})
 
 			progress.ScannedFiles++
@@ -377,7 +380,8 @@ func Scan(ctx context.Context, opts Options) ([]model.DuplicateGroup, model.Scan
 				Dir:     f.dir,
 				Ext:     f.ext,
 				Size:    f.size,
-				ModTime: f.modTime,
+				ModTime:    f.modTime,
+				CreateTime: f.createTime,
 			}
 		}
 		groups = append(groups, model.DuplicateGroup{

@@ -337,6 +337,25 @@ func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
 			"meta": meta,
 		})
 
+	case "delete-group-duplicates":
+		var req struct {
+			GroupID        string `json:"groupId"`
+			ForcePermanent bool   `json:"forcePermanent"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+		task, meta, err := s.mgr.DeleteGroupDuplicates(taskID, req.GroupID, req.ForcePermanent)
+		if err != nil {
+			writeActionErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"task": task,
+			"meta": meta,
+		})
+
 	case "symlink/convert":
 		var req struct {
 			GroupID        string `json:"groupId"`

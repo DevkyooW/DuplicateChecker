@@ -52,7 +52,8 @@ type FileItem struct {
 	Dir     string `json:"dir"`
 	Ext     string `json:"ext"`
 	Size    int64  `json:"size"`
-	ModTime int64  `json:"modTime"`
+	ModTime    int64  `json:"modTime"`
+	CreateTime int64  `json:"createTime"`
 }
 
 // SymlinkItem represents a managed symbolic link pointing to a group's kept file.

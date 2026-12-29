@@ -213,3 +213,52 @@ func TestVerifyManifestExcludesMissingAndSizeChangedWithoutRehashing(t *testing.
 		t.Fatalf("expected group cleaned up after dropping to 1 file, got groups=%d res=%+v", len(updated.Groups), res)
 	}
 }
+
+func TestDeleteGroupDuplicatesRemovesAllNonKeptAndResolvesGroup(t *testing.T) {
+	workDir := t.TempDir()
+	trashDir := t.TempDir()
+	st, _ := store.New(filepath.Join(t.TempDir(), "tasks.json"))
+	mgr, _ := New(st)
+	mgr.trashSupportedFn = func() (bool, string) { return true, "" }
+	mgr.moveToTrashFn = func(p string) error {
+		return os.Rename(p, filepath.Join(trashDir, filepath.Base(p)))
+	}
+
+	payload := []byte("group-bulk-delete-payload")
+	for _, n := range []string{"1.jpg", "2.jpg", "3.jpg", "4.jpg"} {
+		_ = os.WriteFile(filepath.Join(workDir, n), payload, 0o644)
+	}
+
+	task, _ := mgr.CreateTask("bulk-del", []string{workDir}, false)
+	_, _ = mgr.StartTask(task.ID, false)
+	task = waitForStatus(t, mgr, task.ID, model.StatusCompleted)
+	if len(task.Groups) != 1 || len(task.Groups[0].Files) != 4 {
+		t.Fatalf("expected 1 group of 4 files")
+	}
+
+	g := task.Groups[0]
+	var keepPath string
+	for _, f := range g.Files {
+		if f.ID == g.KeepFileID {
+			keepPath = f.Path
+		}
+	}
+
+	updated, meta, err := mgr.DeleteGroupDuplicates(task.ID, g.ID, false)
+	if err != nil {
+		t.Fatalf("DeleteGroupDuplicates failed: %v", err)
+	}
+	if !meta.UsedTrash {
+		t.Fatalf("expected trash to be used")
+	}
+	if len(updated.Groups) != 0 {
+		t.Fatalf("expected resolved group to be removed, got %d groups", len(updated.Groups))
+	}
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatalf("expected kept file %s to remain intact on disk", keepPath)
+	}
+	trashEntries, _ := os.ReadDir(trashDir)
+	if len(trashEntries) != 3 {
+		t.Fatalf("expected 3 duplicate files in trash, got %d", len(trashEntries))
+	}
+}
