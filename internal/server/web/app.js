@@ -18,6 +18,7 @@
     symlinkModalTarget: null,
     pendingPermanentAction: null,
     confirmTimers: new Map(),
+    lastTaskVersions: new Map(),
     eventSource: null,
   };
 
@@ -194,6 +195,9 @@
       state.tasks[idx] = task;
     } else {
       state.tasks.unshift(task);
+    }
+    if (task.updatedAt) {
+      state.lastTaskVersions.set(task.id, task.updatedAt);
     }
     if (!state.selectedTaskId && state.tasks.length > 0) {
       state.selectedTaskId = state.tasks[0].id;
@@ -529,6 +533,10 @@
           if (cur) renderGroups(cur);
         } else if (ev.type === 'task_created' || ev.type === 'task_updated') {
           if (ev.data) {
+            const prevVer = state.lastTaskVersions.get(ev.data.id);
+            if (ev.type === 'task_updated' && prevVer && ev.data.updatedAt && ev.data.updatedAt <= prevVer) {
+              return;
+            }
             upsertTask(ev.data);
             renderTaskList();
             if (ev.taskId === state.selectedTaskId) {
@@ -1101,6 +1109,11 @@
         const fid = target.dataset.fileId;
         const confirmLabel = trashActive ? '确认移至回收站?' : '⚠️ 将永久删除! 确认?';
         requireSecondClick(target, `del-file-${fid}`, confirmLabel, () => {
+          const row = target.closest('.file-row');
+          if (row) {
+            row.style.opacity = '0.45';
+            row.style.pointerEvents = 'none';
+          }
           execDeleteFile(task.id, gid, fid, !trashActive);
         });
         return;

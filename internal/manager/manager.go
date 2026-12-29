@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/DevkyooW/DuplicateChecker/internal/model"
 	"github.com/DevkyooW/DuplicateChecker/internal/platform"
@@ -42,6 +43,9 @@ type Manager struct {
 
 	subMu       sync.Mutex
 	subscribers map[chan model.SSEEvent]struct{}
+
+	persistCh   chan struct{}
+	persistDone chan struct{}
 }
 
 // New creates a Manager and loads persisted tasks and settings from disk.
@@ -55,7 +59,10 @@ func New(st *store.Store) (*Manager, error) {
 		trashSupportedFn: platform.TrashSupported,
 		moveToTrashFn:    platform.MoveToTrash,
 		subscribers:      make(map[chan model.SSEEvent]struct{}),
+		persistCh:        make(chan struct{}, 1),
+		persistDone:      make(chan struct{}),
 	}
+	go m.persistLoop()
 	loaded, settings, err := st.Load()
 	if err != nil {
 		return nil, err
@@ -127,14 +134,42 @@ func (m *Manager) broadcast(evType, taskID string, data interface{}) {
 	m.subMu.Unlock()
 }
 
+// persistLocked schedules an asynchronous debounced save so API responses return immediately.
 func (m *Manager) persistLocked() {
+	select {
+	case m.persistCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) persistNow() {
+	m.mu.RLock()
 	list := make([]*model.Task, 0, len(m.order))
 	for _, id := range m.order {
 		if t, ok := m.tasks[id]; ok {
-			list = append(list, t)
+			list = append(list, cloneTask(t))
 		}
 	}
-	_ = m.store.Save(list, m.settings)
+	settings := m.settings
+	m.mu.RUnlock()
+	_ = m.store.Save(list, settings)
+}
+
+func (m *Manager) persistLoop() {
+	for {
+		select {
+		case <-m.persistDone:
+			return
+		case <-m.persistCh:
+			// Coalesce rapid consecutive deletes into a single disk write.
+			time.Sleep(120 * time.Millisecond)
+			select {
+			case <-m.persistCh:
+			default:
+			}
+			m.persistNow()
+		}
+	}
 }
 
 func cloneTask(t *model.Task) *model.Task {
@@ -892,7 +927,6 @@ func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult
 // Shutdown cleanly stops all running scans and saves state.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for id, rs := range m.running {
 		rs.gate.Close()
 		rs.cancel()
@@ -902,7 +936,13 @@ func (m *Manager) Shutdown() {
 			t.Progress.Phase = model.PhaseIdle
 		}
 	}
-	m.persistLocked()
+	m.mu.Unlock()
+	select {
+	case <-m.persistDone:
+	default:
+		close(m.persistDone)
+	}
+	m.persistNow()
 }
 
 func findGroupIdx(t *model.Task, groupID string) int {
