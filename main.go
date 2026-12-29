@@ -9,10 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -229,47 +230,29 @@ func main() {
 	defer removeRuntimeStateIfMine()
 
 	var httpServer *http.Server
+	var restartRequested int32
+	var stopOnce sync.Once
 
-	shutdownFn := func() {
-		fmt.Println("\n收到关闭指令，正在保存任务清单并退出...")
-		mgr.Shutdown()
-		removeRuntimeStateIfMine()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if httpServer != nil {
-			_ = httpServer.Shutdown(ctx)
-		}
+	triggerStop := func(restart bool) {
+		stopOnce.Do(func() {
+			if restart {
+				atomic.StoreInt32(&restartRequested, 1)
+				fmt.Println("\n收到重启指令，正在保存清单并重启服务...")
+			} else {
+				fmt.Println("\n收到关闭指令，正在保存任务清单并退出...")
+			}
+			if httpServer != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				defer cancel()
+				_ = httpServer.Shutdown(ctx)
+				// Force-close lingering SSE connections so shutdown/restart returns promptly.
+				_ = httpServer.Close()
+			}
+		})
 	}
 
-	restartFn := func() {
-		fmt.Println("\n收到重启指令，正在保存清单并重启服务...")
-		mgr.Shutdown()
-		removeRuntimeStateIfMine()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if httpServer != nil {
-			_ = httpServer.Shutdown(ctx)
-		}
-		_ = ln.Close()
-
-		exe, err := setup.ResolveExecutablePath()
-		if err != nil {
-			log.Printf("重启失败（无法解析程序路径）: %v", err)
-			return
-		}
-		args := []string{
-			"-host", *host,
-			"-port", strconv.Itoa(actualPort),
-			"-data", *dataPath,
-			"-no-open",
-		}
-		cmd := exec.Command(exe, args...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			log.Printf("启动新进程失败: %v", err)
-		}
-	}
+	shutdownFn := func() { triggerStop(false) }
+	restartFn := func() { triggerStop(true) }
 
 	srv := server.New(mgr, server.ServerInfo{
 		Version:  appVersion,
@@ -309,6 +292,28 @@ func main() {
 
 	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("服务异常退出: %v", err)
+	}
+
+	// Perform cleanup deterministically in main() after Serve returns,
+	// so the process never exits prematurely before RestartSelf executes.
+	mgr.Shutdown()
+	removeRuntimeStateIfMine()
+	_ = ln.Close()
+
+	if atomic.LoadInt32(&restartRequested) == 1 {
+		exe, err := setup.ResolveExecutablePath()
+		if err != nil {
+			exe = os.Args[0]
+		}
+		args := []string{
+			"-host", *host,
+			"-port", strconv.Itoa(actualPort),
+			"-data", *dataPath,
+			"-no-open",
+		}
+		if err := platform.RestartSelf(exe, args); err != nil {
+			log.Fatalf("重启服务失败: %v", err)
+		}
 	}
 }
 
