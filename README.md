@@ -18,12 +18,26 @@
 - **网页端服务控制**：支持直接在网页顶部一键**重启服务**或**关闭服务**（关闭后 10 秒倒计时自动关闭本标签页）。
 - **内置 MCP Server 与 Agent Skill（免路径硬编码）**：同一程序直接支持 `-mcp`（stdio JSON-RPC 2.0）和 `-init` 自动登记路径，解决每个用户放置程序路径不同的问题。
 
-## 快速启动
+## 快速启动与关闭（macOS / Windows / Linux）
 
-```bash
-./DuplicateChecker
-```
-程序默认从 `8080` 端口启动（被占用自动顺延），自动打开浏览器并输出本机与局域网访问地址。
+### macOS
+- **启动**：双击 `start-mac.command` 或终端运行 `./DuplicateChecker`
+- **关闭**：在网页右上角点击「**关闭服务**」（10 秒后自动关闭标签页），或双击 `stop-mac.command` / 运行 `./DuplicateChecker -stop`
+- **解决 macOS 提示“Apple 无法验证...”**：由于未经过付费 Apple Developer ID 公证，首次从外部下载/传输的二进制会带有系统隔离属性（`com.apple.quarantine`）。执行以下任一方式即可永久解除拦截：
+  ```bash
+  xattr -cr /你的目录/DuplicateChecker
+  ```
+  或者直接在本机执行 `go build -o DuplicateChecker .` 本地编译（本地编译产物不会触发 Gatekeeper）。
+
+### Windows
+- **启动**：双击 `start-windows.bat` 或直接双击 `DuplicateChecker.exe`
+- **关闭**：在网页点击「**关闭服务**」，或双击 `stop-windows.bat` / 运行 `DuplicateChecker.exe -stop`
+
+### Linux
+- **启动**：运行 `./start-linux.sh` 或 `./DuplicateChecker`
+- **关闭**：在网页点击「**关闭服务**」，或运行 `./stop-linux.sh` / `./DuplicateChecker -stop`
+
+程序默认从 `8080` 端口启动（被占用自动顺延），自动打开浏览器并输出本机与局域网访问地址；可用 `./DuplicateChecker -status` 查看运行状态。
 
 ## 作为 MCP / Agent Skill 安装
 

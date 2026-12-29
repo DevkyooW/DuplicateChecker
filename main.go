@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -24,6 +26,82 @@ import (
 
 const appVersion = "1.1.0"
 
+type runtimeState struct {
+	PID       int    `json:"pid"`
+	Port      int    `json:"port"`
+	LocalURL  string `json:"localUrl"`
+	StartedAt string `json:"startedAt"`
+}
+
+func runtimeStatePath() string {
+	return filepath.Join(store.DefaultConfigDir(), "runtime.json")
+}
+
+func writeRuntimeState(port int, localURL string) {
+	dir := store.DefaultConfigDir()
+	_ = os.MkdirAll(dir, 0o755)
+	st := runtimeState{
+		PID:       os.Getpid(),
+		Port:      port,
+		LocalURL:  localURL,
+		StartedAt: time.Now().Format(time.RFC3339),
+	}
+	if b, err := json.MarshalIndent(st, "", "  "); err == nil {
+		_ = os.WriteFile(runtimeStatePath(), b, 0o644)
+	}
+}
+
+func removeRuntimeStateIfMine() {
+	raw, err := os.ReadFile(runtimeStatePath())
+	if err != nil {
+		return
+	}
+	var st runtimeState
+	if json.Unmarshal(raw, &st) == nil && st.PID == os.Getpid() {
+		_ = os.Remove(runtimeStatePath())
+	}
+}
+
+func readRuntimeState() (*runtimeState, error) {
+	raw, err := os.ReadFile(runtimeStatePath())
+	if err != nil {
+		return nil, err
+	}
+	var st runtimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func stopRunningInstance() error {
+	st, err := readRuntimeState()
+	if err != nil {
+		return fmt.Errorf("未检测到正在运行的 DuplicateChecker 服务")
+	}
+
+	// 1. Prefer graceful HTTP shutdown so manifests flush cleanly.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, httpErr := client.Post(st.LocalURL+"/api/system/shutdown", "application/json", nil)
+	if httpErr == nil {
+		_ = resp.Body.Close()
+		fmt.Printf("已向运行中的服务 (%s, PID %d) 发送优雅关闭指令。\n", st.LocalURL, st.PID)
+		return nil
+	}
+
+	// 2. Fallback: terminate recorded PID directly.
+	if st.PID > 0 {
+		if proc, findErr := os.FindProcess(st.PID); findErr == nil {
+			_ = proc.Signal(os.Interrupt)
+			time.Sleep(300 * time.Millisecond)
+			_ = proc.Kill()
+		}
+	}
+	_ = os.Remove(runtimeStatePath())
+	fmt.Printf("已清理服务进程 (PID %d)。\n", st.PID)
+	return nil
+}
+
 func main() {
 	defaultPort := 8080
 	if envPort := os.Getenv("PORT"); envPort != "" {
@@ -37,11 +115,38 @@ func main() {
 	dataPath := flag.String("data", store.DefaultDataPath(), "任务与清单持久化 JSON 路径")
 	noOpen := flag.Bool("no-open", false, "启动后不自动打开浏览器")
 
+	stopMode := flag.Bool("stop", false, "停止正在运行的 DuplicateChecker 后台服务")
+	statusMode := flag.Bool("status", false, "查看当前服务运行状态")
 	mcpMode := flag.Bool("mcp", false, "以 MCP (Model Context Protocol) stdio 模式运行，供 AI Agent 调用")
 	initMode := flag.Bool("init", false, "初始化登记当前程序路径，并生成 MCP 配置与便携 Skill")
 	printMCP := flag.Bool("print-mcp-config", false, "仅输出当前程序路径对应的 MCP JSON 配置片段")
 	installSkillDir := flag.String("install-skill", "", "将便携 Agent Skill (SKILL.md) 安装到指定目录")
 	flag.Parse()
+
+	if *stopMode {
+		if err := stopRunningInstance(); err != nil {
+			fmt.Println(err.Error())
+		}
+		return
+	}
+
+	if *statusMode {
+		st, err := readRuntimeState()
+		if err != nil {
+			fmt.Println("状态: 未运行")
+			return
+		}
+		client := &http.Client{Timeout: 1 * time.Second}
+		resp, err := client.Get(st.LocalURL + "/api/info")
+		if err == nil {
+			_ = resp.Body.Close()
+			fmt.Printf("状态: 运行中\n地址: %s\nPID:  %d\n启动: %s\n", st.LocalURL, st.PID, st.StartedAt)
+		} else {
+			fmt.Println("状态: 未运行（存在过期状态文件）")
+			_ = os.Remove(runtimeStatePath())
+		}
+		return
+	}
 
 	if *printMCP {
 		binPath, err := setup.ResolveExecutablePath()
@@ -120,11 +225,15 @@ func main() {
 		}
 	}
 
+	writeRuntimeState(actualPort, localURL)
+	defer removeRuntimeStateIfMine()
+
 	var httpServer *http.Server
 
 	shutdownFn := func() {
 		fmt.Println("\n收到关闭指令，正在保存任务清单并退出...")
 		mgr.Shutdown()
+		removeRuntimeStateIfMine()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if httpServer != nil {
@@ -135,6 +244,7 @@ func main() {
 	restartFn := func() {
 		fmt.Println("\n收到重启指令，正在保存清单并重启服务...")
 		mgr.Shutdown()
+		removeRuntimeStateIfMine()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if httpServer != nil {
@@ -180,6 +290,7 @@ func main() {
 		fmt.Printf("  局域网访问: %s\n", u)
 	}
 	fmt.Printf("  清单存储: %s\n", *dataPath)
+	fmt.Printf("  停止服务: ./DuplicateChecker -stop 或在网页点击「关闭服务」\n")
 	fmt.Printf("==============================================\n")
 
 	if !*noOpen {
@@ -193,11 +304,7 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		fmt.Println("\n正在保存任务清单并退出...")
-		mgr.Shutdown()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(ctx)
+		shutdownFn()
 	}()
 
 	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
