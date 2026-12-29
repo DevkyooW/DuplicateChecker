@@ -8,18 +8,21 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/DevkyooW/DuplicateChecker/internal/manager"
+	"github.com/DevkyooW/DuplicateChecker/internal/mcp"
 	"github.com/DevkyooW/DuplicateChecker/internal/platform"
 	"github.com/DevkyooW/DuplicateChecker/internal/server"
+	"github.com/DevkyooW/DuplicateChecker/internal/setup"
 	"github.com/DevkyooW/DuplicateChecker/internal/store"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.1.0"
 
 func main() {
 	defaultPort := 8080
@@ -33,7 +36,56 @@ func main() {
 	port := flag.Int("port", defaultPort, "首选端口（被占用时自动顺延自适应）")
 	dataPath := flag.String("data", store.DefaultDataPath(), "任务与清单持久化 JSON 路径")
 	noOpen := flag.Bool("no-open", false, "启动后不自动打开浏览器")
+
+	mcpMode := flag.Bool("mcp", false, "以 MCP (Model Context Protocol) stdio 模式运行，供 AI Agent 调用")
+	initMode := flag.Bool("init", false, "初始化登记当前程序路径，并生成 MCP 配置与便携 Skill")
+	printMCP := flag.Bool("print-mcp-config", false, "仅输出当前程序路径对应的 MCP JSON 配置片段")
+	installSkillDir := flag.String("install-skill", "", "将便携 Agent Skill (SKILL.md) 安装到指定目录")
 	flag.Parse()
+
+	if *printMCP {
+		binPath, err := setup.ResolveExecutablePath()
+		if err != nil {
+			log.Fatalf("解析当前程序路径失败: %v", err)
+		}
+		snippet, err := setup.MCPConfigJSON(binPath)
+		if err != nil {
+			log.Fatalf("生成 MCP 配置失败: %v", err)
+		}
+		fmt.Println(snippet)
+		return
+	}
+
+	if *installSkillDir != "" {
+		binPath, _ := setup.ResolveExecutablePath()
+		outPath, err := setup.InstallSkill(*installSkillDir, binPath)
+		if err != nil {
+			log.Fatalf("安装 Skill 失败: %v", err)
+		}
+		fmt.Printf("已安装 Skill 至: %s\n", outPath)
+		return
+	}
+
+	if *initMode {
+		cfg, snippet, err := setup.Init(appVersion, *dataPath)
+		if err != nil {
+			log.Fatalf("初始化配置失败: %v", err)
+		}
+		skillPath, _ := setup.InstallSkill("", cfg.BinaryPath)
+		fmt.Printf("==============================================\n")
+		fmt.Printf("  DuplicateChecker v%s 初始化完成\n", appVersion)
+		fmt.Printf("  已登记程序路径: %s\n", cfg.BinaryPath)
+		fmt.Printf("  配置目录:       %s\n", store.DefaultConfigDir())
+		if skillPath != "" {
+			fmt.Printf("  便携 Skill:     %s\n", skillPath)
+		}
+		fmt.Printf("==============================================\n")
+		fmt.Printf("\n可将以下 MCP 配置复制到 Claude Desktop / Cursor / Windsurf / Gemini CLI：\n\n%s\n", snippet)
+		return
+	}
+
+	// Silently keep binary path registry up-to-date whenever user launches from a new location.
+	_, _, _ = setup.Init(appVersion, *dataPath)
 
 	st, err := store.New(*dataPath)
 	if err != nil {
@@ -43,6 +95,16 @@ func main() {
 	mgr, err := manager.New(st)
 	if err != nil {
 		log.Fatalf("加载任务清单失败: %v", err)
+	}
+
+	// MCP stdio mode: keep stdout strictly reserved for JSON-RPC 2.0 messages.
+	if *mcpMode {
+		defer mgr.Shutdown()
+		mcpSrv := mcp.New(mgr, appVersion)
+		if err := mcpSrv.RunStdio(); err != nil {
+			log.Fatalf("MCP 服务退出: %v", err)
+		}
+		return
 	}
 
 	ln, actualPort, err := listenAdaptive(*host, *port)
@@ -58,14 +120,55 @@ func main() {
 		}
 	}
 
+	var httpServer *http.Server
+
+	shutdownFn := func() {
+		fmt.Println("\n收到关闭指令，正在保存任务清单并退出...")
+		mgr.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if httpServer != nil {
+			_ = httpServer.Shutdown(ctx)
+		}
+	}
+
+	restartFn := func() {
+		fmt.Println("\n收到重启指令，正在保存清单并重启服务...")
+		mgr.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if httpServer != nil {
+			_ = httpServer.Shutdown(ctx)
+		}
+		_ = ln.Close()
+
+		exe, err := setup.ResolveExecutablePath()
+		if err != nil {
+			log.Printf("重启失败（无法解析程序路径）: %v", err)
+			return
+		}
+		args := []string{
+			"-host", *host,
+			"-port", strconv.Itoa(actualPort),
+			"-data", *dataPath,
+			"-no-open",
+		}
+		cmd := exec.Command(exe, args...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			log.Printf("启动新进程失败: %v", err)
+		}
+	}
+
 	srv := server.New(mgr, server.ServerInfo{
 		Version:  appVersion,
 		Port:     actualPort,
 		LocalURL: localURL,
 		LanURLs:  lanURLs,
-	})
+	}, restartFn, shutdownFn)
 
-	httpServer := &http.Server{
+	httpServer = &http.Server{
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -86,7 +189,6 @@ func main() {
 		}()
 	}
 
-	// Graceful shutdown on Ctrl+C / SIGTERM.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -103,8 +205,6 @@ func main() {
 	}
 }
 
-// listenAdaptive binds to preferredPort, probing up to +100 ports if occupied,
-// and finally falling back to an OS-assigned ephemeral port (:0).
 func listenAdaptive(host string, preferredPort int) (net.Listener, int, error) {
 	if preferredPort > 0 {
 		maxPort := preferredPort + 100

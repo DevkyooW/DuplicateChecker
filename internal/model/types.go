@@ -25,6 +25,25 @@ const (
 	PhaseDone         ScanPhase = "done"
 )
 
+// Settings holds persisted application-wide preferences.
+type Settings struct {
+	PreferTrash bool `json:"preferTrash"`
+}
+
+// DefaultSettings returns the default application settings.
+func DefaultSettings() Settings {
+	return Settings{
+		PreferTrash: true,
+	}
+}
+
+// ActionMeta returns extra metadata about a file deletion or symlink replacement operation.
+type ActionMeta struct {
+	UsedTrash       bool   `json:"usedTrash"`
+	PermanentDelete bool   `json:"permanentDelete"`
+	Message         string `json:"message,omitempty"`
+}
+
 // FileItem represents a single real file on disk within a duplicate group.
 type FileItem struct {
 	ID      string `json:"id"`
@@ -57,44 +76,44 @@ type DuplicateGroup struct {
 
 // ScanProgress tracks live progress metrics for a task.
 type ScanProgress struct {
-	Phase              ScanPhase `json:"phase"`
-	ScannedFiles       int64     `json:"scannedFiles"`
-	ScannedBytes       int64     `json:"scannedBytes"`
-	CandidateFiles     int64     `json:"candidateFiles"`
-	HashedFiles        int64     `json:"hashedFiles"`
-	DuplicateGroups    int       `json:"duplicateGroups"`
-	DuplicateFiles     int       `json:"duplicateFiles"`
-	ReclaimableBytes   int64     `json:"reclaimableBytes"`
-	CurrentPath        string    `json:"currentPath,omitempty"`
-	StartedAt          int64     `json:"startedAt,omitempty"`
-	FinishedAt         int64     `json:"finishedAt,omitempty"`
-	LastVerifiedAt     int64     `json:"lastVerifiedAt,omitempty"`
-	LastVerifySummary  string    `json:"lastVerifySummary,omitempty"`
+	Phase             ScanPhase `json:"phase"`
+	ScannedFiles      int64     `json:"scannedFiles"`
+	ScannedBytes      int64     `json:"scannedBytes"`
+	CandidateFiles    int64     `json:"candidateFiles"`
+	HashedFiles       int64     `json:"hashedFiles"`
+	DuplicateGroups   int       `json:"duplicateGroups"`
+	DuplicateFiles    int       `json:"duplicateFiles"`
+	ReclaimableBytes  int64     `json:"reclaimableBytes"`
+	CurrentPath       string    `json:"currentPath,omitempty"`
+	StartedAt         int64     `json:"startedAt,omitempty"`
+	FinishedAt        int64     `json:"finishedAt,omitempty"`
+	LastVerifiedAt    int64     `json:"lastVerifiedAt,omitempty"`
+	LastVerifySummary string    `json:"lastVerifySummary,omitempty"`
 }
 
 // Task represents a user-created scan task and its persisted manifest.
 type Task struct {
-	ID         string           `json:"id"`
-	Name       string           `json:"name"`
-	Folders    []string         `json:"folders"`
-	SkipEmpty  bool             `json:"skipEmpty"`
-	Status     TaskStatus       `json:"status"`
-	Error      string           `json:"error,omitempty"`
-	CreatedAt  int64            `json:"createdAt"`
-	UpdatedAt  int64            `json:"updatedAt"`
-	Progress   ScanProgress     `json:"progress"`
-	Groups     []DuplicateGroup `json:"groups"`
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Folders   []string         `json:"folders"`
+	SkipEmpty bool             `json:"skipEmpty"`
+	Status    TaskStatus       `json:"status"`
+	Error     string           `json:"error,omitempty"`
+	CreatedAt int64            `json:"createdAt"`
+	UpdatedAt int64            `json:"updatedAt"`
+	Progress  ScanProgress     `json:"progress"`
+	Groups    []DuplicateGroup `json:"groups"`
 }
 
 // VerifyResult summarizes a manifest-based existence check.
 type VerifyResult struct {
-	CheckedFiles     int    `json:"checkedFiles"`
-	ExcludedFiles    int    `json:"excludedFiles"`
-	RemovedGroups    int    `json:"removedGroups"`
-	UpdatedSymlinks  int    `json:"updatedSymlinks"`
-	RemovedSymlinks  int    `json:"removedSymlinks"`
-	Summary          string `json:"summary"`
-	VerifiedAt       int64  `json:"verifiedAt"`
+	CheckedFiles    int    `json:"checkedFiles"`
+	ExcludedFiles   int    `json:"excludedFiles"`
+	RemovedGroups   int    `json:"removedGroups"`
+	UpdatedSymlinks int    `json:"updatedSymlinks"`
+	RemovedSymlinks int    `json:"removedSymlinks"`
+	Summary         string `json:"summary"`
+	VerifiedAt      int64  `json:"verifiedAt"`
 }
 
 // SSEEvent is broadcast to connected web clients.

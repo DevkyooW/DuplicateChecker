@@ -9,15 +9,16 @@ import (
 	"github.com/DevkyooW/DuplicateChecker/internal/model"
 )
 
-// Store handles thread-safe persistent storage of tasks and manifests.
+// Store handles thread-safe persistent storage of tasks, manifests, and settings.
 type Store struct {
 	mu       sync.Mutex
 	filePath string
 }
 
 type persistedData struct {
-	Version int           `json:"version"`
-	Tasks   []*model.Task `json:"tasks"`
+	Version  int             `json:"version"`
+	Settings *model.Settings `json:"settings,omitempty"`
+	Tasks    []*model.Task   `json:"tasks"`
 }
 
 // New creates a new JSON-backed store at the specified file path.
@@ -29,28 +30,33 @@ func New(filePath string) (*Store, error) {
 	return &Store{filePath: filePath}, nil
 }
 
-// Load reads persisted tasks from disk. Returns an empty slice if file does not exist.
-func (s *Store) Load() ([]*model.Task, error) {
+// Load reads persisted tasks and settings from disk.
+func (s *Store) Load() ([]*model.Task, model.Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	defSettings := model.DefaultSettings()
 	raw, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []*model.Task{}, nil
+			return []*model.Task{}, defSettings, nil
 		}
-		return nil, err
+		return nil, defSettings, err
 	}
 	if len(raw) == 0 {
-		return []*model.Task{}, nil
+		return []*model.Task{}, defSettings, nil
 	}
 
 	var data persistedData
 	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
+		return nil, defSettings, err
+	}
+	settings := defSettings
+	if data.Settings != nil {
+		settings = *data.Settings
 	}
 	if data.Tasks == nil {
-		return []*model.Task{}, nil
+		return []*model.Task{}, settings, nil
 	}
 
 	// Normalize any tasks that were interrupted mid-scan before restart.
@@ -72,17 +78,18 @@ func (s *Store) Load() ([]*model.Task, error) {
 		}
 		t.RecomputeStats()
 	}
-	return data.Tasks, nil
+	return data.Tasks, settings, nil
 }
 
-// Save atomically persists all tasks and manifests to disk.
-func (s *Store) Save(tasks []*model.Task) error {
+// Save atomically persists all tasks, manifests, and settings to disk.
+func (s *Store) Save(tasks []*model.Task, settings model.Settings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	data := persistedData{
-		Version: 1,
-		Tasks:   tasks,
+		Version:  2,
+		Settings: &settings,
+		Tasks:    tasks,
 	}
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
@@ -96,10 +103,15 @@ func (s *Store) Save(tasks []*model.Task) error {
 	return os.Rename(tmpPath, s.filePath)
 }
 
+// DefaultConfigDir returns the standard per-user config directory for DuplicateChecker.
+func DefaultConfigDir() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "DuplicateChecker")
+	}
+	return filepath.Join(".", "data")
+}
+
 // DefaultDataPath returns the default manifest storage path in the user's config directory.
 func DefaultDataPath() string {
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "DuplicateChecker", "tasks.json")
-	}
-	return filepath.Join(".", "data", "tasks.json")
+	return filepath.Join(DefaultConfigDir(), "tasks.json")
 }

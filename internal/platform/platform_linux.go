@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -101,4 +102,60 @@ func OpenBrowser(targetURL string) error {
 // FileManagerName returns the localized name of the OS file manager.
 func FileManagerName() string {
 	return "文件管理器"
+}
+
+// TrashSupported reports whether a desktop trash utility (gio / trash-put / kioclient5) is installed.
+func TrashSupported() (bool, string) {
+	for _, bin := range []string{"gio", "trash-put", "kioclient5"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			return true, ""
+		}
+	}
+	return false, "当前 Linux 环境未安装回收站工具（gio / trash-put / kioclient5），删除操作将会永久删除文件"
+}
+
+// MoveToTrash moves a file to the Linux freedesktop Trash via gio, trash-put, or kioclient5.
+func MoveToTrash(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	if _, err := os.Lstat(absPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+
+	if _, err := exec.LookPath("gio"); err == nil {
+		var stderr bytes.Buffer
+		cmd := exec.Command("gio", "trash", absPath)
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return fmt.Errorf("gio trash 失败: %s", strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+
+	if _, err := exec.LookPath("trash-put"); err == nil {
+		var stderr bytes.Buffer
+		cmd := exec.Command("trash-put", absPath)
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return fmt.Errorf("trash-put 失败: %s", strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+
+	if _, err := exec.LookPath("kioclient5"); err == nil {
+		var stderr bytes.Buffer
+		cmd := exec.Command("kioclient5", "move", absPath, "trash:/")
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return fmt.Errorf("kioclient5 移入回收站失败: %s", strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+
+	return fmt.Errorf("当前系统不支持回收站")
 }

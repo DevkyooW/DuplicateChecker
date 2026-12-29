@@ -13,46 +13,82 @@ import (
 	"sync"
 
 	"github.com/DevkyooW/DuplicateChecker/internal/model"
+	"github.com/DevkyooW/DuplicateChecker/internal/platform"
 	"github.com/DevkyooW/DuplicateChecker/internal/scanner"
 	"github.com/DevkyooW/DuplicateChecker/internal/store"
 )
+
+// ErrTrashFailed indicates moving to trash failed at runtime (e.g. unsupported volume).
+var ErrTrashFailed = errors.New("TRASH_FAILED")
 
 type runningScan struct {
 	cancel context.CancelFunc
 	gate   *scanner.PauseGate
 }
 
-// Manager coordinates scan tasks, parallel execution, file deletion,
-// symlink lifecycle maintenance, manifest existence checks, and SSE broadcasts.
+// Manager coordinates scan tasks, parallel execution, file deletion (trash-first),
+// symlink lifecycle maintenance, manifest existence checks, settings, and SSE broadcasts.
 type Manager struct {
-	mu      sync.RWMutex
-	tasks   map[string]*model.Task
-	order   []string
-	running map[string]*runningScan
-	store   *store.Store
+	mu       sync.RWMutex
+	tasks    map[string]*model.Task
+	order    []string
+	running  map[string]*runningScan
+	settings model.Settings
+	store    *store.Store
+
+	// Overridable hooks for deterministic testing.
+	trashSupportedFn func() (bool, string)
+	moveToTrashFn    func(path string) error
 
 	subMu       sync.Mutex
 	subscribers map[chan model.SSEEvent]struct{}
 }
 
-// New creates a Manager and loads persisted tasks from disk.
+// New creates a Manager and loads persisted tasks and settings from disk.
 func New(st *store.Store) (*Manager, error) {
 	m := &Manager{
-		tasks:       make(map[string]*model.Task),
-		order:       make([]string, 0),
-		running:     make(map[string]*runningScan),
-		store:       st,
-		subscribers: make(map[chan model.SSEEvent]struct{}),
+		tasks:            make(map[string]*model.Task),
+		order:            make([]string, 0),
+		running:          make(map[string]*runningScan),
+		settings:         model.DefaultSettings(),
+		store:            st,
+		trashSupportedFn: platform.TrashSupported,
+		moveToTrashFn:    platform.MoveToTrash,
+		subscribers:      make(map[chan model.SSEEvent]struct{}),
 	}
-	loaded, err := st.Load()
+	loaded, settings, err := st.Load()
 	if err != nil {
 		return nil, err
 	}
+	m.settings = settings
 	for _, t := range loaded {
 		m.tasks[t.ID] = t
 		m.order = append(m.order, t.ID)
 	}
 	return m, nil
+}
+
+// TrashStatus reports whether the current OS supports moving files to Trash.
+func (m *Manager) TrashStatus() (bool, string) {
+	return m.trashSupportedFn()
+}
+
+// GetSettings returns the current persisted application settings.
+func (m *Manager) GetSettings() model.Settings {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settings
+}
+
+// UpdateSettings updates and persists application settings.
+func (m *Manager) UpdateSettings(s model.Settings) model.Settings {
+	m.mu.Lock()
+	m.settings = s
+	m.persistLocked()
+	cur := m.settings
+	m.mu.Unlock()
+	m.broadcast("settings_updated", "", cur)
+	return cur
 }
 
 // Subscribe registers a new SSE listener channel.
@@ -86,7 +122,6 @@ func (m *Manager) broadcast(evType, taskID string, data interface{}) {
 		select {
 		case ch <- ev:
 		default:
-			// Drop if client is slow to avoid blocking scanner.
 		}
 	}
 	m.subMu.Unlock()
@@ -99,7 +134,7 @@ func (m *Manager) persistLocked() {
 			list = append(list, t)
 		}
 	}
-	_ = m.store.Save(list)
+	_ = m.store.Save(list, m.settings)
 }
 
 func cloneTask(t *model.Task) *model.Task {
@@ -115,7 +150,7 @@ func cloneTask(t *model.Task) *model.Task {
 	return &cp
 }
 
-// ListTasks returns snapshots of all tasks in creation order (newest first).
+// ListTasks returns snapshots of all tasks (newest first).
 func (m *Manager) ListTasks() []*model.Task {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -249,7 +284,6 @@ func (m *Manager) DeleteTask(id string) error {
 }
 
 // StartTask starts or resumes a scan task. Supports parallel execution across multiple tasks.
-// If rescan is true, any existing running scan for this task is stopped and a fresh scan starts.
 func (m *Manager) StartTask(id string, rescan bool) (*model.Task, error) {
 	m.mu.Lock()
 	t, ok := m.tasks[id]
@@ -258,7 +292,6 @@ func (m *Manager) StartTask(id string, rescan bool) (*model.Task, error) {
 		return nil, errors.New("任务不存在")
 	}
 
-	// If currently paused and not requesting a fresh rescan, simply resume.
 	if !rescan && t.Status == model.StatusPaused {
 		if rs, active := m.running[id]; active {
 			t.Status = model.StatusScanning
@@ -271,21 +304,18 @@ func (m *Manager) StartTask(id string, rescan bool) (*model.Task, error) {
 		}
 	}
 
-	// If already scanning and not rescanning, return current state.
 	if !rescan && t.Status == model.StatusScanning {
 		snap := cloneTask(t)
 		m.mu.Unlock()
 		return snap, nil
 	}
 
-	// Stop existing run if any.
 	if rs, active := m.running[id]; active {
 		rs.gate.Close()
 		rs.cancel()
 		delete(m.running, id)
 	}
 
-	// Preserve existing managed symlinks indexed by hash so rescanning retains symlink tracking.
 	preservedSymlinks := make(map[string][]model.SymlinkItem)
 	for _, g := range t.Groups {
 		if len(g.Symlinks) > 0 {
@@ -333,7 +363,6 @@ func (m *Manager) StartTask(id string, rescan bool) (*model.Task, error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 
-		// Only apply results if this goroutine is still the active run for this task.
 		if m.running[id] != rs {
 			return
 		}
@@ -354,7 +383,6 @@ func (m *Manager) StartTask(id string, rescan bool) (*model.Task, error) {
 				cur.Progress.Phase = model.PhaseIdle
 			}
 		} else {
-			// Re-attach preserved managed symlinks whose hash still matches.
 			for i := range groups {
 				if links, ok := preservedSymlinks[groups[i].Hash]; ok {
 					valid := make([]model.SymlinkItem, 0, len(links))
@@ -458,50 +486,78 @@ func (m *Manager) SetKeepFile(taskID, groupID, fileID string) (*model.Task, erro
 	return snap, nil
 }
 
-// DeleteFile deletes a file from disk (including the suggested-keep file).
-// If the suggested-keep file is deleted, another remaining file is automatically promoted
-// and all managed symlinks in the group are re-pointed to the new suggested-keep file.
-// If all real files in the group are deleted, all corresponding managed symlinks are automatically removed.
-func (m *Manager) DeleteFile(taskID, groupID, fileID string) (*model.Task, error) {
+// removeSourceFile removes a file according to PreferTrash and TrashSupported settings.
+// When PreferTrash is enabled and Trash is supported, it moves the file to Trash first.
+// If Trash fails at runtime (e.g. network drive), it returns ErrTrashFailed unless forcePermanent is true.
+func (m *Manager) removeSourceFile(path string, preferTrash bool, forcePermanent bool) (model.ActionMeta, error) {
+	if _, err := os.Lstat(path); err != nil {
+		if os.IsNotExist(err) {
+			return model.ActionMeta{Message: "文件已不存在，已从清单移除"}, nil
+		}
+		return model.ActionMeta{}, err
+	}
+
+	supported, _ := m.trashSupportedFn()
+	if preferTrash && supported && !forcePermanent {
+		if err := m.moveToTrashFn(path); err != nil {
+			return model.ActionMeta{}, fmt.Errorf("%w: %v", ErrTrashFailed, err)
+		}
+		return model.ActionMeta{
+			UsedTrash:       true,
+			PermanentDelete: false,
+			Message:         "已移至回收站",
+		}, nil
+	}
+
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return model.ActionMeta{}, fmt.Errorf("永久删除文件失败: %w", err)
+	}
+	return model.ActionMeta{
+		UsedTrash:       false,
+		PermanentDelete: true,
+		Message:         "已永久删除",
+	}, nil
+}
+
+// DeleteFile deletes a file from disk (trash-first when PreferTrash is enabled).
+func (m *Manager) DeleteFile(taskID, groupID, fileID string, forcePermanent bool) (*model.Task, model.ActionMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	t, ok := m.tasks[taskID]
 	if !ok {
-		return nil, errors.New("任务不存在")
+		return nil, model.ActionMeta{}, errors.New("任务不存在")
 	}
 	gi := findGroupIdx(t, groupID)
 	if gi < 0 {
-		return nil, errors.New("分组不存在")
+		return nil, model.ActionMeta{}, errors.New("分组不存在")
 	}
 	g := &t.Groups[gi]
 	fi := findFileIdx(g, fileID)
 	if fi < 0 {
-		return nil, errors.New("文件不存在")
+		return nil, model.ActionMeta{}, errors.New("文件不存在")
 	}
 
 	targetPath := g.Files[fi].Path
-	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("删除文件失败: %w", err)
+	meta, err := m.removeSourceFile(targetPath, m.settings.PreferTrash, forcePermanent)
+	if err != nil {
+		return nil, model.ActionMeta{}, err
 	}
 
-	// Remove from group's real file list.
 	g.Files = append(g.Files[:fi], g.Files[fi+1:]...)
 
 	if len(g.Files) == 0 {
-		// All real files deleted -> automatically remove all managed symlinks for this group!
 		removeAllGroupSymlinks(g)
 		t.Groups = append(t.Groups[:gi], t.Groups[gi+1:]...)
 	} else {
 		if g.KeepFileID == fileID {
-			// Auto-promote another remaining file as the new suggested keep!
 			g.KeepFileID = g.Files[0].ID
 			_ = syncGroupSymlinks(g)
 		}
-		// If only 1 real file remains and no managed symlinks exist, keep it visible until user refreshes or leaves it?
-		// Keeping single-file group visible briefly or pruning? Wait: user requirement 4 says:
-		// "预选的也支持删除，删除后自动设置另一个文件为建议保留；支持软链接创建，自动维护到最新的预选文件，如果所有都删除了，自动移除对应的软链接"
-		// Keeping the group visible while >= 1 real file remains lets the user also delete the last remaining file (which then removes the symlinks!).
+		// Duplicate resolved: only 1 real file remains and no managed symlinks -> remove from task result list.
+		if len(g.Files) == 1 && len(g.Symlinks) == 0 {
+			t.Groups = append(t.Groups[:gi], t.Groups[gi+1:]...)
+		}
 	}
 
 	t.RecomputeStats()
@@ -509,41 +565,43 @@ func (m *Manager) DeleteFile(taskID, groupID, fileID string) (*model.Task, error
 	m.persistLocked()
 	snap := cloneTask(t)
 	go m.broadcast("task_updated", taskID, snap)
-	return snap, nil
+	return snap, meta, nil
 }
 
-// ConvertFileToSymlink replaces a non-kept duplicate file with a symlink pointing to the group's suggested-keep file.
-func (m *Manager) ConvertFileToSymlink(taskID, groupID, fileID string) (*model.Task, error) {
+// ConvertFileToSymlink replaces a non-kept duplicate file with a symlink pointing to the suggested-keep file.
+// The original duplicate source file is moved to Trash first when PreferTrash is enabled.
+func (m *Manager) ConvertFileToSymlink(taskID, groupID, fileID string, forcePermanent bool) (*model.Task, model.ActionMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	t, ok := m.tasks[taskID]
 	if !ok {
-		return nil, errors.New("任务不存在")
+		return nil, model.ActionMeta{}, errors.New("任务不存在")
 	}
 	gi := findGroupIdx(t, groupID)
 	if gi < 0 {
-		return nil, errors.New("分组不存在")
+		return nil, model.ActionMeta{}, errors.New("分组不存在")
 	}
 	g := &t.Groups[gi]
 	if g.KeepFileID == fileID {
-		return nil, errors.New("不能将当前建议保留的文件自身转为软链接")
+		return nil, model.ActionMeta{}, errors.New("不能将当前建议保留的文件自身转为软链接")
 	}
 	fi := findFileIdx(g, fileID)
 	if fi < 0 {
-		return nil, errors.New("文件不存在")
+		return nil, model.ActionMeta{}, errors.New("文件不存在")
 	}
 	keepPath := getKeepPath(g)
 	if keepPath == "" {
-		return nil, errors.New("当前分组没有有效的建议保留文件")
+		return nil, model.ActionMeta{}, errors.New("当前分组没有有效的建议保留文件")
 	}
 
 	dupPath := g.Files[fi].Path
-	if err := os.Remove(dupPath); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("移除原重复文件失败: %w", err)
+	meta, err := m.removeSourceFile(dupPath, m.settings.PreferTrash, forcePermanent)
+	if err != nil {
+		return nil, model.ActionMeta{}, err
 	}
 	if err := createSymlink(keepPath, dupPath); err != nil {
-		return nil, err
+		return nil, model.ActionMeta{}, err
 	}
 
 	g.Files = append(g.Files[:fi], g.Files[fi+1:]...)
@@ -554,45 +612,67 @@ func (m *Manager) ConvertFileToSymlink(taskID, groupID, fileID string) (*model.T
 		CreatedAt: model.NowUnix(),
 	})
 
+	if meta.UsedTrash {
+		meta.Message = "源文件已移至回收站，并已创建软链接"
+	} else {
+		meta.Message = "源文件已永久删除，并已创建软链接"
+	}
+
 	t.RecomputeStats()
 	t.UpdatedAt = model.NowUnix()
 	m.persistLocked()
 	snap := cloneTask(t)
 	go m.broadcast("task_updated", taskID, snap)
-	return snap, nil
+	return snap, meta, nil
 }
 
 // ConvertGroupToSymlinks replaces all non-kept duplicate files in a group with symlinks pointing to the suggested-keep file.
-func (m *Manager) ConvertGroupToSymlinks(taskID, groupID string) (*model.Task, error) {
+// Source files are moved to Trash first when PreferTrash is enabled.
+func (m *Manager) ConvertGroupToSymlinks(taskID, groupID string, forcePermanent bool) (*model.Task, model.ActionMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	t, ok := m.tasks[taskID]
 	if !ok {
-		return nil, errors.New("任务不存在")
+		return nil, model.ActionMeta{}, errors.New("任务不存在")
 	}
 	gi := findGroupIdx(t, groupID)
 	if gi < 0 {
-		return nil, errors.New("分组不存在")
+		return nil, model.ActionMeta{}, errors.New("分组不存在")
 	}
 	g := &t.Groups[gi]
 	keepPath := getKeepPath(g)
 	if keepPath == "" {
-		return nil, errors.New("当前分组没有有效的建议保留文件")
+		return nil, model.ActionMeta{}, errors.New("当前分组没有有效的建议保留文件")
 	}
 
 	remaining := make([]model.FileItem, 0, 1)
-	for _, f := range g.Files {
+	var usedTrashCount, permCount int
+
+	for idx, f := range g.Files {
 		if f.ID == g.KeepFileID {
 			remaining = append(remaining, f)
 			continue
 		}
-		if err := os.Remove(f.Path); err != nil && !os.IsNotExist(err) {
-			remaining = append(remaining, f)
-			return nil, fmt.Errorf("替换 %s 失败: %w", f.Name, err)
+		meta, err := m.removeSourceFile(f.Path, m.settings.PreferTrash, forcePermanent)
+		if err != nil {
+			remaining = append(remaining, g.Files[idx:]...)
+			g.Files = remaining
+			t.RecomputeStats()
+			m.persistLocked()
+			return nil, model.ActionMeta{}, err
 		}
 		if err := createSymlink(keepPath, f.Path); err != nil {
-			return nil, err
+			remaining = append(remaining, g.Files[idx+1:]...)
+			g.Files = remaining
+			t.RecomputeStats()
+			m.persistLocked()
+			return nil, model.ActionMeta{}, err
+		}
+		if meta.UsedTrash {
+			usedTrashCount++
+		} else {
+			permCount++
 		}
 		g.Symlinks = append(g.Symlinks, model.SymlinkItem{
 			ID:        newID(),
@@ -603,15 +683,25 @@ func (m *Manager) ConvertGroupToSymlinks(taskID, groupID string) (*model.Task, e
 	}
 	g.Files = remaining
 
+	outMeta := model.ActionMeta{
+		UsedTrash:       usedTrashCount > 0,
+		PermanentDelete: permCount > 0,
+	}
+	if usedTrashCount > 0 && permCount == 0 {
+		outMeta.Message = fmt.Sprintf("已将 %d 个源文件移至回收站并替换为软链接", usedTrashCount)
+	} else {
+		outMeta.Message = fmt.Sprintf("已永久删除 %d 个源文件并替换为软链接", permCount)
+	}
+
 	t.RecomputeStats()
 	t.UpdatedAt = model.NowUnix()
 	m.persistLocked()
 	snap := cloneTask(t)
 	go m.broadcast("task_updated", taskID, snap)
-	return snap, nil
+	return snap, outMeta, nil
 }
 
-// CreateCustomSymlink creates a new managed symlink at linkPath (or inside targetDir) pointing to the group's suggested-keep file.
+// CreateCustomSymlink creates a new managed symlink pointing to the group's suggested-keep file.
 func (m *Manager) CreateCustomSymlink(taskID, groupID, linkPath string) (*model.Task, error) {
 	linkPath = strings.TrimSpace(linkPath)
 	if linkPath == "" {
@@ -639,7 +729,6 @@ func (m *Manager) CreateCustomSymlink(taskID, groupID, linkPath string) (*model.
 	if err != nil {
 		absLink = filepath.Clean(linkPath)
 	}
-	// If user picked a directory, place the symlink inside it using the kept file's name.
 	if info, statErr := os.Stat(absLink); statErr == nil && info.IsDir() {
 		absLink = filepath.Join(absLink, filepath.Base(keepPath))
 	}
@@ -694,6 +783,10 @@ func (m *Manager) DeleteSymlink(taskID, groupID, symlinkID string) (*model.Task,
 
 	removeIfSymlink(g.Symlinks[si].Path)
 	g.Symlinks = append(g.Symlinks[:si], g.Symlinks[si+1:]...)
+	if len(g.Files) <= 1 && len(g.Symlinks) == 0 {
+		t.Groups = append(t.Groups[:gi], t.Groups[gi+1:]...)
+	}
+	t.RecomputeStats()
 
 	t.UpdatedAt = model.NowUnix()
 	m.persistLocked()
@@ -702,9 +795,7 @@ func (m *Manager) DeleteSymlink(taskID, groupID, symlinkID string) (*model.Task,
 	return snap, nil
 }
 
-// VerifyManifest performs a manifest-based existence check:
-// ONLY checks whether each recorded file still exists (as a regular file) and matches its recorded logical size.
-// NEVER recomputes hashes. Missing or size-mismatched files are treated as non-existent and excluded.
+// VerifyManifest performs a manifest-based existence check without recomputing hashes.
 func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -731,7 +822,6 @@ func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult
 		for _, f := range g.Files {
 			res.CheckedFiles++
 			fi, err := os.Lstat(f.Path)
-			// Must exist, be a regular file (not symlink/dir), and match exact recorded logical size.
 			if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
 				res.ExcludedFiles++
 				continue
@@ -742,7 +832,6 @@ func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult
 			}
 		}
 
-		// Prune vanished symlinks from manifest first.
 		validLinks := make([]model.SymlinkItem, 0, len(g.Symlinks))
 		for _, s := range g.Symlinks {
 			if fi, err := os.Lstat(s.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -755,7 +844,6 @@ func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult
 		g.Symlinks = validLinks
 
 		if len(g.Files) == 0 {
-			// All real files gone -> automatically remove all managed symlinks and drop group.
 			res.RemovedSymlinks += len(g.Symlinks)
 			removeAllGroupSymlinks(&g)
 			res.RemovedGroups++
@@ -770,7 +858,6 @@ func (m *Manager) VerifyManifest(taskID string) (*model.Task, model.VerifyResult
 			}
 		}
 
-		// If only 1 file remains and no managed symlinks exist, it's no longer a duplicate group.
 		if len(g.Files) < 2 && len(g.Symlinks) == 0 {
 			res.RemovedGroups++
 			continue
@@ -890,7 +977,6 @@ func syncGroupSymlinks(g *model.DuplicateGroup) error {
 		if link.Target == keepPath {
 			continue
 		}
-		// Only replace if it doesn't exist or is currently a symlink (never overwrite a real file).
 		if fi, err := os.Lstat(link.Path); err == nil {
 			if fi.Mode()&os.ModeSymlink == 0 {
 				continue
@@ -912,4 +998,55 @@ func newID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// ImportTask adds an imported task snapshot into the manager with a fresh ID
+// and normalized status so it never conflicts with existing tasks.
+func (m *Manager) ImportTask(in *model.Task) (*model.Task, error) {
+	if in == nil {
+		return nil, errors.New("导入数据为空")
+	}
+	cp := cloneTask(in)
+	cp.ID = newID()
+	if strings.TrimSpace(cp.Name) == "" {
+		if len(cp.Folders) > 0 {
+			cp.Name = filepath.Base(cp.Folders[0])
+		} else {
+			cp.Name = "导入的任务"
+		}
+	}
+	if cp.Status == model.StatusScanning || cp.Status == model.StatusPaused || cp.Status == "" {
+		if len(cp.Groups) > 0 {
+			cp.Status = model.StatusCompleted
+		} else {
+			cp.Status = model.StatusIdle
+		}
+	}
+	cp.Progress.Phase = model.PhaseIdle
+	if cp.CreatedAt == 0 {
+		cp.CreatedAt = model.NowUnix()
+	}
+	cp.UpdatedAt = model.NowUnix()
+	if cp.Groups == nil {
+		cp.Groups = []model.DuplicateGroup{}
+	}
+	for i := range cp.Groups {
+		if cp.Groups[i].Files == nil {
+			cp.Groups[i].Files = []model.FileItem{}
+		}
+		if cp.Groups[i].Symlinks == nil {
+			cp.Groups[i].Symlinks = []model.SymlinkItem{}
+		}
+	}
+	cp.RecomputeStats()
+
+	m.mu.Lock()
+	m.tasks[cp.ID] = cp
+	m.order = append(m.order, cp.ID)
+	m.persistLocked()
+	snap := cloneTask(cp)
+	m.mu.Unlock()
+
+	m.broadcast("task_created", cp.ID, snap)
+	return snap, nil
 }

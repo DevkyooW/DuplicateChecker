@@ -2,18 +2,25 @@
   'use strict';
 
   const state = {
-    info: { fileManagerName: '文件管理器', port: 0, lanUrls: [] },
+    info: {
+      fileManagerName: '文件管理器',
+      port: 0,
+      lanUrls: [],
+      trashSupported: true,
+      trashReason: '',
+      settings: { preferTrash: true },
+    },
     tasks: [],
     selectedTaskId: null,
     collapsedGroups: new Set(),
     filterText: '',
     draftFolders: [],
     symlinkModalTarget: null,
+    pendingPermanentAction: null,
     confirmTimers: new Map(),
     eventSource: null,
   };
 
-  // --- Utilities ---
   const $ = (id) => document.getElementById(id);
 
   function formatBytes(bytes) {
@@ -71,6 +78,10 @@
     return map[phase] || '准备中...';
   }
 
+  function willUseTrash() {
+    return Boolean(state.info.trashSupported && state.info.settings?.preferTrash);
+  }
+
   function showToast(msg, type = 'info') {
     const container = $('toast-container');
     const el = document.createElement('div');
@@ -93,12 +104,15 @@
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `请求失败 (${res.status})`);
+      const err = new Error(data.error || `请求失败 (${res.status})`);
+      err.code = data.code || '';
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
 
-  // --- Theme Management (Light / Dark / Auto with persistence) ---
+  // --- Theme Management ---
   const darkMql = window.matchMedia('(prefers-color-scheme: dark)');
 
   function applyTheme(mode) {
@@ -116,7 +130,33 @@
     if (saved === 'auto') applyTheme('auto');
   });
 
-  // --- Drawer (Mobile/Tablet) ---
+  // --- Trash Settings UI ---
+  function renderTrashUI() {
+    const chk = $('chk-prefer-trash');
+    const wrap = $('trash-toggle-wrap');
+    const label = $('trash-toggle-label');
+    const banner = $('trash-unsupported-banner');
+
+    chk.checked = Boolean(state.info.settings?.preferTrash);
+    if (!state.info.trashSupported) {
+      chk.disabled = true;
+      wrap.classList.add('trash-unsupported');
+      label.textContent = '回收站不可用';
+      wrap.title = state.info.trashReason || '当前系统不支持回收站，删除将会永久删除文件';
+      banner.textContent = `⚠️ ${state.info.trashReason || '当前系统不支持回收站，每次删除或转为软链接都将永久删除源文件。'}`;
+      banner.classList.remove('hidden');
+    } else {
+      chk.disabled = false;
+      wrap.classList.remove('trash-unsupported');
+      label.textContent = chk.checked ? '优先放入回收站' : '直接永久删除';
+      wrap.title = chk.checked
+        ? '删除文件或转为软链接时，优先将源文件放入系统回收站'
+        : '已关闭回收站：删除文件或转为软链接将永久删除源文件';
+      banner.classList.add('hidden');
+    }
+  }
+
+  // --- Drawer ---
   function setDrawer(open) {
     $('sidebar').classList.toggle('open', open);
     $('drawer-backdrop').classList.toggle('open', open);
@@ -143,7 +183,7 @@
       btn.classList.remove('btn-confirming');
       btn.textContent = btn.dataset.origText;
       state.confirmTimers.delete(key);
-    }, 4000);
+    }, 4500);
     state.confirmTimers.set(key, timer);
   }
 
@@ -217,7 +257,6 @@
       .map((f) => `<span class="folder-chip" title="${escapeHtml(f)}">📁 ${escapeHtml(f)}</span>`)
       .join('');
 
-    // Controls visibility
     const isScanning = task.status === 'scanning';
     const isPaused = task.status === 'paused';
     const btnStart = $('btn-start');
@@ -244,7 +283,6 @@
       btnVerify.disabled = (task.groups || []).length === 0;
     }
 
-    // Error banner
     const errEl = $('task-error-banner');
     if (task.error) {
       errEl.textContent = `扫描出错：${task.error}`;
@@ -253,7 +291,6 @@
       errEl.classList.add('hidden');
     }
 
-    // Verify summary banner
     const verifyEl = $('verify-banner');
     if (task.progress?.lastVerifySummary) {
       verifyEl.textContent = `上次存在性检查（${formatTime(task.progress.lastVerifiedAt)}）：${task.progress.lastVerifySummary}`;
@@ -309,7 +346,7 @@
     if (groups.length === 0) {
       let msg = '点击上方“开始扫描”查找重复文件。';
       if (task.status === 'scanning') msg = '正在高速扫描中，请稍候...';
-      else if (task.status === 'completed') msg = '太棒了，当前目录未发现重复文件！';
+      else if (task.status === 'completed') msg = '太棒了，当前任务已无重复文件！';
       else if (task.status === 'stopped') msg = '扫描已停止，可随时重新开始。';
       container.innerHTML = `<div class="card" style="padding:36px 18px;text-align:center;color:var(--text-secondary);">${msg}</div>`;
       return;
@@ -331,6 +368,7 @@
     }
 
     const fmName = state.info.fileManagerName || '文件管理器';
+    const trashActive = willUseTrash();
 
     container.innerHTML = filtered
       .map((g) => {
@@ -343,6 +381,10 @@
         const filesHtml = (g.files || [])
           .map((f) => {
             const isKeep = f.id === g.keepFileId;
+            const exactBytes = `${(f.size || 0).toLocaleString('zh-CN')} 字节`;
+            const delTitle = trashActive
+              ? (isKeep ? '移至回收站（将自动切换另一个文件为建议保留）' : '移至回收站（二次点击确认）')
+              : '⚠️ 当前将永久删除此文件（二次点击确认）';
             return `
               <div class="file-row ${isKeep ? 'is-keep' : ''}" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}">
                 <div class="file-row-top">
@@ -352,15 +394,16 @@
                       : `<button class="btn btn-secondary btn-xs" data-action="set-keep" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}" title="设为建议保留（同步更新受管软链接）">设为保留</button>`
                   }
                   <span class="file-name">${escapeHtml(f.name)}</span>
+                  <span class="file-size-chip" title="${escapeHtml(exactBytes)}">${formatBytes(f.size)}</span>
                   <div class="file-inline-actions">
                     <button class="btn btn-secondary btn-xs" data-action="open-file" data-path="${escapeHtml(f.path)}" title="使用默认应用打开">打开</button>
                     <button class="btn btn-secondary btn-xs" data-action="reveal-file" data-path="${escapeHtml(f.path)}" title="在${escapeHtml(fmName)}中显示">在${escapeHtml(fmName)}查看</button>
                     ${
                       !isKeep
-                        ? `<button class="btn btn-link-accent btn-xs" data-action="convert-symlink" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}" title="删除此重复文件并在原位创建指向建议保留文件的软链接">转为软链接</button>`
+                        ? `<button class="btn btn-link-accent btn-xs" data-action="convert-symlink" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}" title="${trashActive ? '将源文件移至回收站并在原位创建指向建议保留文件的软链接' : '⚠️ 将永久删除源文件并在原位创建软链接'}">转为软链接</button>`
                         : ''
                     }
-                    <button class="btn btn-danger-outline btn-xs" data-action="delete-file" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}" title="${isKeep ? '删除建议保留文件（将自动切换另一个文件为建议保留）' : '删除此重复文件（需二次点击确认）'}">删除</button>
+                    <button class="btn btn-danger-outline btn-xs" data-action="delete-file" data-group-id="${escapeHtml(g.id)}" data-file-id="${escapeHtml(f.id)}" title="${escapeHtml(delTitle)}">删除</button>
                   </div>
                 </div>
                 <div class="file-row-sub">
@@ -411,7 +454,7 @@
               <div class="group-header-actions" onclick="event.stopPropagation()">
                 ${
                   g.files.length > 1
-                    ? `<button class="btn btn-link-accent btn-xs" data-action="convert-group-symlinks" data-group-id="${escapeHtml(g.id)}" title="将本组所有非保留文件替换为指向保留文件的软链接">全部转为软链接</button>`
+                    ? `<button class="btn btn-link-accent btn-xs" data-action="convert-group-symlinks" data-group-id="${escapeHtml(g.id)}" title="${trashActive ? '将非保留源文件移至回收站并全部替换为软链接' : '⚠️ 将永久删除非保留源文件并全部替换为软链接'}">全部转为软链接</button>`
                     : ''
                 }
                 <button class="btn btn-secondary btn-xs" data-action="open-symlink-modal" data-group-id="${escapeHtml(g.id)}">新建软链接</button>
@@ -434,6 +477,12 @@
 
   function closeModal(id) {
     $(id).classList.add('hidden');
+  }
+
+  function promptPermanentFallback(errMsg, retryFn) {
+    state.pendingPermanentAction = retryFn;
+    $('perm-confirm-msg').textContent = `${errMsg}。当前文件无法移入回收站，是否改为永久删除？（此操作不可恢复）`;
+    openModal('modal-perm-confirm');
   }
 
   function renderDraftFolders() {
@@ -473,7 +522,12 @@
     es.onmessage = (e) => {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.type === 'task_created' || ev.type === 'task_updated') {
+        if (ev.type === 'settings_updated' && ev.data) {
+          state.info.settings = ev.data;
+          renderTrashUI();
+          const cur = getSelectedTask();
+          if (cur) renderGroups(cur);
+        } else if (ev.type === 'task_created' || ev.type === 'task_updated') {
           if (ev.data) {
             upsertTask(ev.data);
             renderTaskList();
@@ -500,35 +554,171 @@
         }
       } catch (_) {}
     };
+  }
 
-    es.onerror = () => {
-      // Browser EventSource auto-reconnects automatically.
-    };
+  // --- Destructive Action Runners (with TRASH_FAILED fallback) ---
+  async function execDeleteFile(taskId, groupId, fileId, forcePermanent = false) {
+    try {
+      const resp = await api(`/api/tasks/${taskId}/delete-file`, 'POST', {
+        groupId,
+        fileId,
+        forcePermanent,
+      });
+      upsertTask(resp.task);
+      renderTaskList();
+      renderTaskDetail();
+      showToast(resp.meta?.message || '文件已删除', resp.meta?.usedTrash ? 'success' : 'warning');
+    } catch (err) {
+      if (err.code === 'TRASH_FAILED' && !forcePermanent) {
+        promptPermanentFallback(err.message, () => execDeleteFile(taskId, groupId, fileId, true));
+      } else {
+        showToast(err.message, 'error');
+      }
+    }
+  }
+
+  async function execConvertSymlink(taskId, groupId, fileId, forcePermanent = false) {
+    try {
+      const resp = await api(`/api/tasks/${taskId}/symlink/convert`, 'POST', {
+        groupId,
+        fileId,
+        forcePermanent,
+      });
+      upsertTask(resp.task);
+      renderTaskList();
+      renderTaskDetail();
+      showToast(resp.meta?.message || '已转换为软链接', 'success');
+    } catch (err) {
+      if (err.code === 'TRASH_FAILED' && !forcePermanent) {
+        promptPermanentFallback(err.message, () => execConvertSymlink(taskId, groupId, fileId, true));
+      } else {
+        showToast(err.message, 'error');
+      }
+    }
+  }
+
+  async function execConvertGroupSymlinks(taskId, groupId, forcePermanent = false) {
+    try {
+      const resp = await api(`/api/tasks/${taskId}/symlink/convert-group`, 'POST', {
+        groupId,
+        forcePermanent,
+      });
+      upsertTask(resp.task);
+      renderTaskList();
+      renderTaskDetail();
+      showToast(resp.meta?.message || '已将该组所有非保留文件转换为软链接', 'success');
+    } catch (err) {
+      if (err.code === 'TRASH_FAILED' && !forcePermanent) {
+        promptPermanentFallback(err.message, () => execConvertGroupSymlinks(taskId, groupId, true));
+      } else {
+        showToast(err.message, 'error');
+      }
+    }
   }
 
   // --- Event Bindings ---
   function bindEvents() {
-    // Theme buttons
     document.querySelectorAll('.theme-btn').forEach((btn) => {
       btn.addEventListener('click', () => applyTheme(btn.dataset.mode));
     });
 
-    // Drawer
+    $('chk-prefer-trash').addEventListener('change', async (e) => {
+      const preferTrash = e.target.checked;
+      try {
+        const res = await api('/api/settings', 'PATCH', { preferTrash });
+        state.info.settings = res.settings;
+        state.info.trashSupported = res.trashSupported;
+        state.info.trashReason = res.trashReason;
+        renderTrashUI();
+        const cur = getSelectedTask();
+        if (cur) renderGroups(cur);
+        showToast(preferTrash ? '已启用：优先放入回收站' : '已关闭回收站：后续删除将永久删除文件', preferTrash ? 'success' : 'warning');
+      } catch (err) {
+        e.target.checked = !preferTrash;
+        showToast(err.message, 'error');
+      }
+    });
+
+    $('btn-restart-server').addEventListener('click', (e) => {
+      requireSecondClick(e.currentTarget, 'sys-restart', '确认重启?', async () => {
+        try {
+          if (state.eventSource) state.eventSource.close();
+          await api('/api/system/restart', 'POST');
+        } catch (_) {}
+        const overlay = $('lifecycle-overlay');
+        $('lifecycle-title').textContent = '正在重启服务...';
+        $('lifecycle-desc').textContent = '服务重启完成后页面将自动重新连接，请稍候。';
+        $('lifecycle-countdown').classList.add('hidden');
+        overlay.classList.remove('hidden');
+
+        const poll = setInterval(async () => {
+          try {
+            const res = await fetch('/api/info', { cache: 'no-store' });
+            if (res.ok) {
+              clearInterval(poll);
+              window.location.reload();
+            }
+          } catch (_) {}
+        }, 600);
+      });
+    });
+
+    $('btn-shutdown-server').addEventListener('click', (e) => {
+      requireSecondClick(e.currentTarget, 'sys-shutdown', '确认关闭服务?', async () => {
+        try {
+          if (state.eventSource) state.eventSource.close();
+          await api('/api/system/shutdown', 'POST');
+        } catch (_) {}
+        const overlay = $('lifecycle-overlay');
+        const titleEl = $('lifecycle-title');
+        const descEl = $('lifecycle-desc');
+        const cdEl = $('lifecycle-countdown');
+
+        let remain = 10;
+        titleEl.textContent = '服务已关闭';
+        descEl.textContent = '本标签页将在倒计时结束后自动关闭。';
+        cdEl.textContent = `${remain}s`;
+        cdEl.classList.remove('hidden');
+        overlay.classList.remove('hidden');
+
+        const timer = setInterval(() => {
+          remain--;
+          if (remain > 0) {
+            cdEl.textContent = `${remain}s`;
+          } else {
+            clearInterval(timer);
+            cdEl.textContent = '0s';
+            try {
+              window.open('', '_self');
+              window.close();
+            } catch (_) {}
+            setTimeout(() => {
+              descEl.textContent = '服务已安全停止。如浏览器拦截了自动关闭标签页，请手动关闭此页面。';
+            }, 350);
+          }
+        }, 1000);
+      });
+    });
+
+    $('btn-confirm-permanent').addEventListener('click', () => {
+      const fn = state.pendingPermanentAction;
+      state.pendingPermanentAction = null;
+      closeModal('modal-perm-confirm');
+      if (fn) fn();
+    });
+
     $('btn-drawer-toggle').addEventListener('click', () => setDrawer(true));
     $('btn-drawer-close').addEventListener('click', () => setDrawer(false));
     $('drawer-backdrop').addEventListener('click', () => setDrawer(false));
 
-    // Create task triggers
     ['btn-new-task-top', 'btn-new-task-side', 'btn-new-task-empty'].forEach((id) => {
       $(id).addEventListener('click', openCreateModal);
     });
 
-    // Close modal buttons
     document.querySelectorAll('.modal-close').forEach((btn) => {
       btn.addEventListener('click', () => closeModal(btn.dataset.close));
     });
 
-    // System folder picker in Create Modal
     $('btn-pick-folder').addEventListener('click', async () => {
       const btn = $('btn-pick-folder');
       btn.disabled = true;
@@ -547,7 +737,6 @@
       }
     });
 
-    // Manual folder add
     const addManualFolder = () => {
       const val = $('input-manual-folder').value.trim();
       if (!val) return;
@@ -573,7 +762,6 @@
       renderDraftFolders();
     });
 
-    // Confirm create task
     $('btn-confirm-create').addEventListener('click', async () => {
       addManualFolder();
       if (state.draftFolders.length === 0) {
@@ -603,7 +791,6 @@
       }
     });
 
-    // Select task from sidebar
     $('task-list').addEventListener('click', (e) => {
       const item = e.target.closest('.task-item');
       if (!item) return;
@@ -615,7 +802,6 @@
       renderTaskDetail();
     });
 
-    // Rename task
     $('btn-rename-task').addEventListener('click', () => {
       const task = getSelectedTask();
       if (!task) return;
@@ -648,7 +834,6 @@
       if (e.key === 'Enter') submitRename();
     });
 
-    // Scan controls
     $('btn-start').addEventListener('click', async () => {
       const task = getSelectedTask();
       if (!task) return;
@@ -703,6 +888,109 @@
       }
     });
 
+    $('btn-export-task').addEventListener('click', () => {
+      const task = getSelectedTask();
+      if (!task) return;
+      window.location.href = `/api/tasks/${encodeURIComponent(task.id)}/export`;
+      showToast('正在下载任务结果文件...', 'info');
+    });
+
+    $('btn-import-tasks').addEventListener('click', () => {
+      $('input-import-files').value = '';
+      $('input-import-files').click();
+    });
+
+    $('input-import-files').addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
+      const fd = new FormData();
+      files.forEach((f) => fd.append('files', f));
+      try {
+        const res = await fetch('/api/tasks/import', { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || '导入失败');
+        (data.imported || []).forEach((t) => upsertTask(t));
+        if (data.imported && data.imported.length > 0) {
+          state.selectedTaskId = data.imported[0].id;
+        }
+        renderTaskList();
+        renderTaskDetail();
+        setDrawer(false);
+        const warn = data.skipped && data.skipped.length > 0 ? `（跳过 ${data.skipped.length} 项）` : '';
+        showToast(`成功导入 ${data.count} 个任务结果${warn}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    $('btn-batch-export').addEventListener('click', () => {
+      if (state.tasks.length === 0) {
+        showToast('当前没有可备份的任务', 'warning');
+        return;
+      }
+      const listEl = $('batch-export-list');
+      listEl.innerHTML = state.tasks
+        .map(
+          (t) => `
+          <div class="batch-export-item">
+            <label>
+              <input type="checkbox" class="batch-export-chk" value="${escapeHtml(t.id)}" checked />
+              <span title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>
+            </label>
+            <span class="pill pill-muted">${t.progress?.duplicateGroups ?? (t.groups?.length || 0)} 组</span>
+          </div>
+        `
+        )
+        .join('');
+      openModal('modal-batch-export');
+    });
+
+    $('btn-batch-select-all').addEventListener('click', () => {
+      document.querySelectorAll('.batch-export-chk').forEach((c) => (c.checked = true));
+    });
+    $('btn-batch-select-none').addEventListener('click', () => {
+      document.querySelectorAll('.batch-export-chk').forEach((c) => (c.checked = false));
+    });
+
+    $('btn-confirm-batch-export').addEventListener('click', async () => {
+      const ids = Array.from(document.querySelectorAll('.batch-export-chk:checked')).map((c) => c.value);
+      if (ids.length === 0) {
+        showToast('请至少勾选一个任务', 'warning');
+        return;
+      }
+      const btn = $('btn-confirm-batch-export');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/tasks/export-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskIds: ids }),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || '导出失败');
+        }
+        const blob = await res.blob();
+        const disp = res.headers.get('Content-Disposition') || '';
+        const match = disp.match(/filename\*=UTF-8''([^;]+)/i) || disp.match(/filename="([^"]+)"/i);
+        const filename = match ? decodeURIComponent(match[1]) : 'DuplicateChecker_backup.zip';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        closeModal('modal-batch-export');
+        showToast(`已导出 ${ids.length} 个任务备份 (${filename})`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     $('btn-verify').addEventListener('click', async () => {
       const task = getSelectedTask();
       if (!task) return;
@@ -738,7 +1026,6 @@
       });
     });
 
-    // Filter & Collapse/Expand All
     $('filter-input').addEventListener('input', (e) => {
       state.filterText = e.target.value;
       const task = getSelectedTask();
@@ -759,13 +1046,13 @@
       renderGroups(task);
     });
 
-    // Delegated group & file actions
     $('groups-container').addEventListener('click', async (e) => {
       const target = e.target.closest('[data-action]');
       if (!target) return;
       const action = target.dataset.action;
       const task = getSelectedTask();
       if (!task) return;
+      const trashActive = willUseTrash();
 
       if (action === 'toggle-group') {
         const gid = target.dataset.groupId;
@@ -812,19 +1099,9 @@
       if (action === 'delete-file') {
         const gid = target.dataset.groupId;
         const fid = target.dataset.fileId;
-        requireSecondClick(target, `del-file-${fid}`, '确认删除?', async () => {
-          try {
-            const updated = await api(`/api/tasks/${task.id}/delete-file`, 'POST', {
-              groupId: gid,
-              fileId: fid,
-            });
-            upsertTask(updated);
-            renderTaskList();
-            renderTaskDetail();
-            showToast('文件已删除', 'success');
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+        const confirmLabel = trashActive ? '确认移至回收站?' : '⚠️ 将永久删除! 确认?';
+        requireSecondClick(target, `del-file-${fid}`, confirmLabel, () => {
+          execDeleteFile(task.id, gid, fid, !trashActive);
         });
         return;
       }
@@ -832,37 +1109,18 @@
       if (action === 'convert-symlink') {
         const gid = target.dataset.groupId;
         const fid = target.dataset.fileId;
-        requireSecondClick(target, `sym-file-${fid}`, '确认转为软链接?', async () => {
-          try {
-            const updated = await api(`/api/tasks/${task.id}/symlink/convert`, 'POST', {
-              groupId: gid,
-              fileId: fid,
-            });
-            upsertTask(updated);
-            renderTaskList();
-            renderTaskDetail();
-            showToast('已替换为指向建议保留文件的软链接', 'success');
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+        const confirmLabel = trashActive ? '确认移入回收站并转链接?' : '⚠️ 源文件将永久删除! 确认?';
+        requireSecondClick(target, `sym-file-${fid}`, confirmLabel, () => {
+          execConvertSymlink(task.id, gid, fid, !trashActive);
         });
         return;
       }
 
       if (action === 'convert-group-symlinks') {
         const gid = target.dataset.groupId;
-        requireSecondClick(target, `sym-grp-${gid}`, '确认全部转换?', async () => {
-          try {
-            const updated = await api(`/api/tasks/${task.id}/symlink/convert-group`, 'POST', {
-              groupId: gid,
-            });
-            upsertTask(updated);
-            renderTaskList();
-            renderTaskDetail();
-            showToast('已将该组所有非保留文件转换为软链接', 'success');
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+        const confirmLabel = trashActive ? '确认全部移入回收站并转链接?' : '⚠️ 源文件将永久删除! 确认?';
+        requireSecondClick(target, `sym-grp-${gid}`, confirmLabel, () => {
+          execConvertGroupSymlinks(task.id, gid, !trashActive);
         });
         return;
       }
@@ -884,6 +1142,7 @@
               symlinkId: sid,
             });
             upsertTask(updated);
+            renderTaskList();
             renderTaskDetail();
             showToast('软链接已移除', 'info');
           } catch (err) {
@@ -893,7 +1152,6 @@
       }
     });
 
-    // Symlink modal folder picker & submit
     $('btn-pick-symlink-dir').addEventListener('click', async () => {
       const btn = $('btn-pick-symlink-dir');
       btn.disabled = true;
@@ -947,6 +1205,7 @@
         ? `端口 ${info.port} · 局域网 ${info.lanUrls[0].replace(/^https?:\/\//, '')}`
         : `端口 ${info.port} · v${info.version}`;
       $('server-badge').textContent = badgeText;
+      renderTrashUI();
 
       state.tasks = tasksResp.tasks || [];
       if (state.tasks.length > 0) {

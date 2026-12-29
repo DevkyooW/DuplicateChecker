@@ -5,6 +5,7 @@ package platform
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -73,4 +74,39 @@ func OpenBrowser(url string) error {
 // FileManagerName returns the localized name of the OS file manager.
 func FileManagerName() string {
 	return "资源管理器"
+}
+
+// TrashSupported reports whether Windows Recycle Bin is available.
+func TrashSupported() (bool, string) {
+	if _, err := exec.LookPath("powershell"); err == nil {
+		return true, ""
+	}
+	return false, "当前 Windows 环境未检测到 PowerShell 回收站接口，将永久删除文件"
+}
+
+// MoveToTrash sends a file to the Windows Recycle Bin without confirmation popups.
+func MoveToTrash(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	if _, err := os.Lstat(absPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	escaped := strings.ReplaceAll(absPath, `'`, `''`)
+	psScript := fmt.Sprintf(`
+Add-Type -AssemblyName Microsoft.VisualBasic
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('%s', [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+`, escaped)
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("移入回收站失败: %s", strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }

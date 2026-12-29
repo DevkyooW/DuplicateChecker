@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DevkyooW/DuplicateChecker/internal/manager"
+	"github.com/DevkyooW/DuplicateChecker/internal/model"
 	"github.com/DevkyooW/DuplicateChecker/internal/platform"
 )
 
@@ -20,28 +21,35 @@ var webFS embed.FS
 
 // ServerInfo describes runtime environment metadata shown in the UI.
 type ServerInfo struct {
-	Version         string   `json:"version"`
-	OS              string   `json:"os"`
-	Arch            string   `json:"arch"`
-	FileManagerName string   `json:"fileManagerName"`
-	Port            int      `json:"port"`
-	LocalURL        string   `json:"localUrl"`
-	LanURLs         []string `json:"lanUrls"`
+	Version         string         `json:"version"`
+	OS              string         `json:"os"`
+	Arch            string         `json:"arch"`
+	FileManagerName string         `json:"fileManagerName"`
+	Port            int            `json:"port"`
+	LocalURL        string         `json:"localUrl"`
+	LanURLs         []string       `json:"lanUrls"`
+	TrashSupported  bool           `json:"trashSupported"`
+	TrashReason     string         `json:"trashReason,omitempty"`
+	Settings        model.Settings `json:"settings"`
 }
 
 // Server serves the REST API, SSE stream, and embedded web UI.
 type Server struct {
-	mgr  *manager.Manager
-	info ServerInfo
-	mux  *http.ServeMux
+	mgr        *manager.Manager
+	info       ServerInfo
+	mux        *http.ServeMux
+	onRestart  func()
+	onShutdown func()
 }
 
 // New creates a new HTTP server handler.
-func New(mgr *manager.Manager, info ServerInfo) *Server {
+func New(mgr *manager.Manager, info ServerInfo, onRestart, onShutdown func()) *Server {
 	s := &Server{
-		mgr:  mgr,
-		info: info,
-		mux:  http.NewServeMux(),
+		mgr:        mgr,
+		info:       info,
+		mux:        http.NewServeMux(),
+		onRestart:  onRestart,
+		onShutdown: onShutdown,
 	}
 	s.routes()
 	return s
@@ -53,12 +61,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("/api/info", s.handleInfo)
+	s.mux.HandleFunc("/api/settings", s.handleSettings)
 	s.mux.HandleFunc("/api/events", s.handleEvents)
 	s.mux.HandleFunc("/api/tasks", s.handleTasks)
+	s.mux.HandleFunc("/api/tasks/export-batch", s.handleBatchExport)
+	s.mux.HandleFunc("/api/tasks/import", s.handleImportTasks)
 	s.mux.HandleFunc("/api/tasks/", s.handleTaskSubroutes)
 	s.mux.HandleFunc("/api/system/pick-folder", s.handlePickFolder)
 	s.mux.HandleFunc("/api/system/open", s.handleOpenFile)
 	s.mux.HandleFunc("/api/system/reveal", s.handleRevealFile)
+	s.mux.HandleFunc("/api/system/restart", s.handleRestart)
+	s.mux.HandleFunc("/api/system/shutdown", s.handleShutdown)
 
 	sub, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -73,11 +86,42 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	supported, reason := s.mgr.TrashStatus()
 	info := s.info
 	info.OS = runtime.GOOS
 	info.Arch = runtime.GOARCH
 	info.FileManagerName = platform.FileManagerName()
+	info.TrashSupported = supported
+	info.TrashReason = reason
+	info.Settings = s.mgr.GetSettings()
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		supported, reason := s.mgr.TrashStatus()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"settings":       s.mgr.GetSettings(),
+			"trashSupported": supported,
+			"trashReason":    reason,
+		})
+	case http.MethodPatch, http.MethodPut:
+		var req model.Settings
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+		updated := s.mgr.UpdateSettings(req)
+		supported, reason := s.mgr.TrashStatus()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"settings":       updated,
+			"trashSupported": supported,
+			"trashReason":    reason,
+		})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +138,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ch := s.mgr.Subscribe()
 	defer s.mgr.Unsubscribe(ch)
 
-	// Initial ping so EventSource transitions to open immediately.
 	fmt.Fprintf(w, "event: connected\ndata: {\"ok\":true}\n\n")
 	flusher.Flush()
 
@@ -204,6 +247,11 @@ func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if action == "export" {
+		s.handleExportTask(w, r, taskID)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -271,50 +319,62 @@ func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
 
 	case "delete-file":
 		var req struct {
-			GroupID string `json:"groupId"`
-			FileID  string `json:"fileId"`
+			GroupID        string `json:"groupId"`
+			FileID         string `json:"fileId"`
+			ForcePermanent bool   `json:"forcePermanent"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "请求参数格式错误")
 			return
 		}
-		task, err := s.mgr.DeleteFile(taskID, req.GroupID, req.FileID)
+		task, meta, err := s.mgr.DeleteFile(taskID, req.GroupID, req.FileID, req.ForcePermanent)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeActionErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, task)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"task": task,
+			"meta": meta,
+		})
 
 	case "symlink/convert":
 		var req struct {
-			GroupID string `json:"groupId"`
-			FileID  string `json:"fileId"`
+			GroupID        string `json:"groupId"`
+			FileID         string `json:"fileId"`
+			ForcePermanent bool   `json:"forcePermanent"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "请求参数格式错误")
 			return
 		}
-		task, err := s.mgr.ConvertFileToSymlink(taskID, req.GroupID, req.FileID)
+		task, meta, err := s.mgr.ConvertFileToSymlink(taskID, req.GroupID, req.FileID, req.ForcePermanent)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeActionErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, task)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"task": task,
+			"meta": meta,
+		})
 
 	case "symlink/convert-group":
 		var req struct {
-			GroupID string `json:"groupId"`
+			GroupID        string `json:"groupId"`
+			ForcePermanent bool   `json:"forcePermanent"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "请求参数格式错误")
 			return
 		}
-		task, err := s.mgr.ConvertGroupToSymlinks(taskID, req.GroupID)
+		task, meta, err := s.mgr.ConvertGroupToSymlinks(taskID, req.GroupID, req.ForcePermanent)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeActionErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, task)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"task": task,
+			"meta": meta,
+		})
 
 	case "symlink/create":
 		var req struct {
@@ -424,6 +484,45 @@ func (s *Server) handleRevealFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "action": "restart"})
+	if s.onRestart != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.onRestart()
+		}()
+	}
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "action": "shutdown"})
+	if s.onShutdown != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.onShutdown()
+		}()
+	}
+}
+
+func writeActionErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, manager.ErrTrashFailed) {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "TRASH_FAILED",
+			"error": err.Error(),
+		})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err.Error())
 }
 
 func decodeJSON(r *http.Request, dst interface{}) error {

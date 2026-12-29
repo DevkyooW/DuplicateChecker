@@ -39,6 +39,10 @@
       </div>
 
       <div class="topbar-right">
+        <label id="trash-toggle-wrap" class="trash-toggle" title="删除文件或转为软链接时，优先将源文件移至系统回收站">
+          <input id="chk-prefer-trash" type="checkbox" checked />
+          <span id="trash-toggle-label">优先放入回收站</span>
+        </label>
         <div class="theme-switcher" role="group" aria-label="主题切换">
           <button class="theme-btn" data-mode="light" title="浅色模式">浅色</button>
           <button class="theme-btn" data-mode="dark" title="深色模式">深色</button>
@@ -48,8 +52,15 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
           <span>新建任务</span>
         </button>
+        <div class="service-actions">
+          <button id="btn-restart-server" class="btn btn-secondary btn-sm" title="重启本地服务">重启</button>
+          <button id="btn-shutdown-server" class="btn btn-danger-outline btn-sm" title="关闭服务并 10 秒后自动关闭页面">关闭服务</button>
+        </div>
       </div>
     </header>
+
+    <!-- Unsupported Trash Global Notice -->
+    <div id="trash-unsupported-banner" class="global-warn-banner hidden"></div>
 
     <!-- Main Body -->
     <div class="workspace-grid">
@@ -72,6 +83,11 @@
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             <span>创建扫描任务</span>
           </button>
+          <div class="sidebar-io-row">
+            <button id="btn-import-tasks" class="btn btn-secondary btn-sm" title="支持单个或批量选择 .json / .zip 导入">导入结果</button>
+            <button id="btn-batch-export" class="btn btn-secondary btn-sm" title="批量选择或一键打包备份任务结果为 .zip">批量备份</button>
+          </div>
+          <input id="input-import-files" type="file" accept=".json,.zip" multiple class="hidden" />
         </div>
       </aside>
 
@@ -86,7 +102,7 @@
             </svg>
           </div>
           <h3>还没有选中扫描任务</h3>
-          <p>创建一个任务并选择需要扫描的文件夹。支持多任务并行扫描、按扩展名与文件体积初筛后计算 SHA-256 精确去重，以及软链接自动维护与清单存在性校验。</p>
+          <p>创建一个任务并选择需要扫描的文件夹。支持多任务并行扫描、按扩展名与文件体积初筛后计算 SHA-256 精确去重，以及回收站保护、软链接自动维护与清单存在性校验。</p>
           <button id="btn-new-task-empty" class="btn btn-primary">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             <span>立即创建任务</span>
@@ -114,6 +130,7 @@
                 <button id="btn-stop" class="btn btn-danger-outline btn-sm hidden">停止</button>
                 <button id="btn-rescan" class="btn btn-secondary btn-sm">重新扫描</button>
                 <button id="btn-verify" class="btn btn-secondary btn-sm" title="仅基于清单检查文件是否存在且大小匹配，不重算哈希">存在性检查</button>
+                <button id="btn-export-task" class="btn btn-secondary btn-sm" title="导出当前任务结果为单文件（默认 文件夹名_dupscanresult.json）">导出结果</button>
                 <button id="btn-delete-task" class="btn btn-ghost-danger btn-sm" title="仅删除任务记录，不删除磁盘文件">删除任务</button>
               </div>
             </div>
@@ -258,6 +275,58 @@
         <button class="btn btn-secondary modal-close" data-close="modal-symlink">取消</button>
         <button id="btn-confirm-symlink" class="btn btn-primary">创建软链接</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Permanent Delete Fallback Modal (when Trash fails at runtime, e.g. network drive) -->
+  <div id="modal-perm-confirm" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-perm-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-perm-title">⚠️ 无法移入回收站</h3>
+        <button class="icon-btn modal-close" data-close="modal-perm-confirm" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="perm-confirm-msg" class="modal-hint"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close" data-close="modal-perm-confirm">取消</button>
+        <button id="btn-confirm-permanent" class="btn btn-danger">确认永久删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Batch Backup / Export Modal -->
+  <div id="modal-batch-export" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-batch-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-batch-title">批量备份（导出任务结果）</h3>
+        <button class="icon-btn modal-close" data-close="modal-batch-export" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">勾选需要备份的任务，导出为 ZIP 压缩包（每个任务保存为独立的 <code>文件夹名_dupscanresult.json</code>，支持随时一键批量导入还原）。</p>
+        <div class="batch-select-bar">
+          <button id="btn-batch-select-all" type="button" class="btn btn-secondary btn-xs">全选</button>
+          <button id="btn-batch-select-none" type="button" class="btn btn-secondary btn-xs">全不选</button>
+        </div>
+        <div id="batch-export-list" class="batch-export-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close" data-close="modal-batch-export">取消</button>
+        <button id="btn-confirm-batch-export" class="btn btn-primary">导出 ZIP 备份</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Service Restart / Shutdown Overlay -->
+  <div id="lifecycle-overlay" class="lifecycle-overlay hidden" role="alertdialog" aria-modal="true">
+    <div class="lifecycle-card">
+      <h2 id="lifecycle-title">正在处理...</h2>
+      <p id="lifecycle-desc"></p>
+      <div id="lifecycle-countdown" class="lifecycle-countdown hidden"></div>
     </div>
   </div>
 
