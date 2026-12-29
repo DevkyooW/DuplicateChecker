@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>DuplicateChecker · 重复文件扫描器</title>
+  <script>
+    (function () {
+      var saved = localStorage.getItem('dc_theme') || 'auto';
+      var resolved = saved === 'auto'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : saved;
+      document.documentElement.setAttribute('data-theme-mode', saved);
+      document.documentElement.setAttribute('data-theme', resolved);
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-drawer-toggle" class="icon-btn mobile-only" aria-label="展开任务列表" title="任务列表">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="8" y="8" width="12" height="12" rx="2.5"></rect>
+              <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"></path>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <span class="brand-name">DuplicateChecker</span>
+            <span id="server-badge" class="brand-sub">连接中...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="theme-switcher" role="group" aria-label="主题切换">
+          <button class="theme-btn" data-mode="light" title="浅色模式">浅色</button>
+          <button class="theme-btn" data-mode="dark" title="深色模式">深色</button>
+          <button class="theme-btn" data-mode="auto" title="跟随系统">自适应</button>
+        </div>
+        <button id="btn-new-task-top" class="btn btn-primary btn-sm">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新建任务</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="workspace-grid">
+      <div id="drawer-backdrop" class="drawer-backdrop"></div>
+
+      <!-- Task Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="扫描任务列表">
+        <div class="sidebar-header">
+          <div class="sidebar-title-row">
+            <h2>扫描任务</h2>
+            <span id="task-count-badge" class="pill pill-muted">0</span>
+          </div>
+          <button id="btn-drawer-close" class="icon-btn mobile-only" aria-label="关闭侧栏">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div id="task-list" class="task-list"></div>
+        <div class="sidebar-footer">
+          <button id="btn-new-task-side" class="btn btn-secondary btn-full">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>创建扫描任务</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Active Task Detail Panel -->
+      <main id="main-content" class="main-content">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+              <circle cx="11.5" cy="13" r="2.5"/>
+              <path d="m15 16.5-1.7-1.7"/>
+            </svg>
+          </div>
+          <h3>还没有选中扫描任务</h3>
+          <p>创建一个任务并选择需要扫描的文件夹。支持多任务并行扫描、按扩展名与文件体积初筛后计算 SHA-256 精确去重，以及软链接自动维护与清单存在性校验。</p>
+          <button id="btn-new-task-empty" class="btn btn-primary">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>立即创建任务</span>
+          </button>
+        </div>
+
+        <div id="task-detail" class="task-detail hidden">
+          <!-- Task Header Card -->
+          <section class="card task-header-card">
+            <div class="task-header-top">
+              <div class="task-title-block">
+                <div class="task-title-line">
+                  <h1 id="detail-title"></h1>
+                  <span id="detail-status" class="status-badge"></span>
+                  <button id="btn-rename-task" class="icon-btn" title="重命名任务" aria-label="重命名任务">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  </button>
+                </div>
+                <div id="detail-folders" class="folder-chips"></div>
+              </div>
+
+              <div class="task-controls">
+                <button id="btn-start" class="btn btn-primary btn-sm">开始扫描</button>
+                <button id="btn-pause" class="btn btn-warning btn-sm hidden">暂停</button>
+                <button id="btn-stop" class="btn btn-danger-outline btn-sm hidden">停止</button>
+                <button id="btn-rescan" class="btn btn-secondary btn-sm">重新扫描</button>
+                <button id="btn-verify" class="btn btn-secondary btn-sm" title="仅基于清单检查文件是否存在且大小匹配，不重算哈希">存在性检查</button>
+                <button id="btn-delete-task" class="btn btn-ghost-danger btn-sm" title="仅删除任务记录，不删除磁盘文件">删除任务</button>
+              </div>
+            </div>
+
+            <!-- Live Progress -->
+            <div id="progress-panel" class="progress-panel hidden">
+              <div class="progress-meta">
+                <span id="progress-phase" class="progress-phase">准备中...</span>
+                <span id="progress-numbers" class="progress-numbers"></span>
+              </div>
+              <div class="progress-bar-track">
+                <div id="progress-bar-fill" class="progress-bar-fill"></div>
+              </div>
+              <div id="progress-path" class="progress-path"></div>
+            </div>
+
+            <!-- Error Banner -->
+            <div id="task-error-banner" class="error-banner hidden"></div>
+
+            <!-- Stats Row -->
+            <div class="stats-grid">
+              <div class="stat-box">
+                <span class="stat-label">已扫描文件</span>
+                <span id="stat-scanned" class="stat-value">0</span>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">重复分组</span>
+                <span id="stat-groups" class="stat-value">0</span>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">重复文件总数</span>
+                <span id="stat-dup-files" class="stat-value">0</span>
+              </div>
+              <div class="stat-box stat-highlight">
+                <span class="stat-label">预计可释放空间</span>
+                <span id="stat-reclaimable" class="stat-value">0 B</span>
+              </div>
+            </div>
+
+            <div id="verify-banner" class="verify-banner hidden"></div>
+          </section>
+
+          <!-- Groups Toolbar -->
+          <section class="groups-toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="filter-input" type="search" placeholder="筛选文件名、路径或扩展名..." autocomplete="off" />
+            </div>
+            <div class="toolbar-actions">
+              <button id="btn-expand-all" class="btn btn-secondary btn-sm">一键全部展开</button>
+              <button id="btn-collapse-all" class="btn btn-secondary btn-sm">一键全部折叠</button>
+            </div>
+          </section>
+
+          <!-- Duplicate Groups Container -->
+          <section id="groups-container" class="groups-container"></section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Create Task Modal -->
+  <div id="modal-create" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-create-title">新建扫描任务</h3>
+        <button class="icon-btn modal-close" data-close="modal-create" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="input-task-name">任务名称（可选，留空自动按目录命名）</label>
+        <input id="input-task-name" class="text-input" type="text" placeholder="例如：素材库去重、下载目录清理" />
+
+        <label class="field-label">目标文件夹（支持添加多个）</label>
+        <div class="folder-picker-row">
+          <button id="btn-pick-folder" type="button" class="btn btn-primary btn-sm">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+            <span>系统选择器添加</span>
+          </button>
+          <input id="input-manual-folder" class="text-input" type="text" placeholder="或直接粘贴文件夹路径后按回车" />
+          <button id="btn-add-manual-folder" type="button" class="btn btn-secondary btn-sm">添加</button>
+        </div>
+        <div id="selected-folders-list" class="selected-folders-list"></div>
+
+        <div class="checkbox-stack">
+          <label class="checkbox-label">
+            <input id="chk-skip-empty" type="checkbox" />
+            <span>忽略 0 字节空文件</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="chk-auto-start" type="checkbox" checked />
+            <span>创建后立即开始扫描</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close" data-close="modal-create">取消</button>
+        <button id="btn-confirm-create" class="btn btn-primary">创建任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Task Modal -->
+  <div id="modal-rename" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-rename-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-rename-title">重命名任务</h3>
+        <button class="icon-btn modal-close" data-close="modal-rename" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="input-rename-task">新任务名称</label>
+        <input id="input-rename-task" class="text-input" type="text" placeholder="输入新的任务名称" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close" data-close="modal-rename">取消</button>
+        <button id="btn-confirm-rename" class="btn btn-primary">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Custom Symlink Modal -->
+  <div id="modal-symlink" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-symlink-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-symlink-title">新建受管软链接</h3>
+        <button class="icon-btn modal-close" data-close="modal-symlink" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">该软链接将指向当前分组的“建议保留”文件。当建议保留文件变更或被删除时，软链接会自动更新指向；当所有实体文件都被删除时，软链接会自动移除。</p>
+        <label class="field-label" for="input-symlink-path">软链接存放目录或完整文件路径</label>
+        <div class="folder-picker-row">
+          <button id="btn-pick-symlink-dir" type="button" class="btn btn-secondary btn-sm">选择目录</button>
+          <input id="input-symlink-path" class="text-input" type="text" placeholder="选择目录（自动使用保留文件名）或输入完整链接路径" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close" data-close="modal-symlink">取消</button>
+        <button id="btn-confirm-symlink" class="btn btn-primary">创建软链接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# Compiled binaries & build outputs
+/DuplicateChecker
+/DuplicateChecker.exe
+/dist/
+*.exe
+*.out
+*.test
+
+# Local runtime data
+/data/
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
